@@ -305,6 +305,7 @@ def build_temporal_2d(b: Ptr[ir.CorbelIrBuilder]) -> Void
   k0 = b.add_const_f32(0.0).to_u16
   k1 = b.add_const_f32(1.0).to_u16
   k_hdr = b.add_const_f32(64.0).to_u16
+  k_mv_hi = b.add_const_f32(512.0).to_u16
   k_half = b.add_const_f32(0.5).to_u16
   k_q = b.add_const_f32(0.25).to_u16
   k_pe_lo = b.add_const_f32(0.0625).to_u16
@@ -333,7 +334,8 @@ def build_temporal_2d(b: Ptr[ir.CorbelIrBuilder]) -> Void
   _ = b.emit(ir.ir_load_hdr_i, 40, 0, 1, 0, 2, 0)
   _ = b.emit(ir.ir_u2f, 8, 0, 0, 0, 0, 0)
   _ = b.emit(ir.ir_u2f, 9, 1, 0, 0, 0, 0)
-  _ = b.emit(ir.ir_load_const_f, 46, 0, 0, 0, 0, k_hdr)
+  # Motion vectors use the same [-512, 512] px range as the dilate/framegen kernels.
+  _ = b.emit(ir.ir_load_const_f, 46, 0, 0, 0, 0, k_mv_hi)
   _ = b.emit(ir.ir_neg_f, 47, 46, 0, 0, 0, 0)
   cb2d_sanitize_nan_to(b, 40, 40, 3, 47, 46, 48, 49)
   cb2d_sanitize_nan_to(b, 41, 41, 3, 47, 46, 48, 49)

@@ -385,6 +385,78 @@ def test_framegen_2d_beats_naive_blend_and_preserves_ui() -> Void
   _ = dummy[0]
 end
 
+def test_temporal_2d_large_motion_vector_resets_history() -> Void
+  mod_tmp = StaticArray[U8, 16384].zero()
+  b = ir.CorbelIrBuilder.zero()
+  cb2d.build_temporal_2d(&b)
+  l_tmp = b.finalize(mod_tmp.as_slice, nil).to_usize
+
+  # Use a 128-px-wide image so an mv_x of 100 px (inside the [-512, 512] range
+  # but outside the old 64 px HDR ceiling) still has pixels that differ between
+  # the two clamps: at x = 80, reprojection with mv_x = 100 lands off the left
+  # edge and must reset the history, while clamping to 64 would reproject to
+  # x = 16 and blend stale history into the output.
+  w: U32 = 128
+  h: U32 = 16
+  n: Usize = 8192
+  curr = StaticArray[F32, 8192].zero()
+  hist = StaticArray[F32, 8192].zero()
+  mv = StaticArray[F32, 8192].zero()
+  react = StaticArray[F32, 8192].zero()
+  out_t = StaticArray[F32, 8192].zero()
+
+  y: U32 = 0
+  while y < h
+    x: U32 = 0
+    while x < w
+      off = (y.to_usize * w.to_usize + x.to_usize) * 4
+      curr[off + 0] = 0.1
+      curr[off + 1] = 0.1
+      curr[off + 2] = 0.1
+      curr[off + 3] = 1.0
+      hist[off + 0] = 0.2
+      hist[off + 1] = 0.2
+      hist[off + 2] = 0.2
+      hist[off + 3] = 1.0
+      mv[off + 0] = 100.0
+      mv[off + 1] = 0.0
+      mv[off + 2] = 0.0
+      mv[off + 3] = 1.0
+      react[off + 0] = 0.0
+      react[off + 1] = 0.0
+      react[off + 2] = 0.0
+      react[off + 3] = 0.0
+      x += 1
+    end
+    y += 1
+  end
+
+  # Bright center with dark cardinal neighbors: variance clipping cannot pull
+  # the stale history all the way to the current value on the clamped path.
+  o_center = (8 * 128 + 80) * 4
+  curr[o_center + 0] = 0.9
+  curr[o_center + 1] = 0.9
+  curr[o_center + 2] = 0.9
+
+  env = sw.SwExecEnv.zero()
+  env.hdr_texs[0] = sw.SwHdrImage2D.new(w, h, &curr[0], n)
+  env.hdr_texs[1] = sw.SwHdrImage2D.new(w, h, &hist[0], n)
+  env.hdr_texs[2] = sw.SwHdrImage2D.new(w, h, &mv[0], n)
+  env.hdr_texs[3] = sw.SwHdrImage2D.new(w, h, &react[0], n)
+  env.hdr_texs[4] = sw.SwHdrImage2D.new(w, h, &out_t[0], n)
+  env.params_f[0] = 1.0.to_f32 / (w.to_f32 - 1.0)
+  env.params_f[1] = 1.0.to_f32 / (h.to_f32 - 1.0)
+  env.params_f[2] = 1.0
+  env.params_f[3] = 0.2
+  env.params_f[4] = 0.0
+  env.params_f[5] = 1.25
+  t.assert(sw.dispatch_compute_sw(mod_tmp.as_slice.slice(0, l_tmp), &env, w, h, 1) == abi.corbel_ok, "temporal_2d large-mv dispatch ok")
+
+  t.assert(sw.f32_abs(out_t[o_center + 0] - 0.9) < 0.001, "mv_x=100 OOB resets R to current")
+  t.assert(sw.f32_abs(out_t[o_center + 1] - 0.9) < 0.001, "mv_x=100 OOB resets G to current")
+  t.assert(sw.f32_abs(out_t[o_center + 2] - 0.9) < 0.001, "mv_x=100 OOB resets B to current")
+end
+
 def test_framegen_2d_both_warps_oob_falls_back_to_current() -> Void
   mod_fg = StaticArray[U8, 16384].zero()
   b = ir.CorbelIrBuilder.zero()
