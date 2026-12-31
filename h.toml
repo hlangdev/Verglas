@@ -1,5 +1,5 @@
 name = "verglas"
-version = "0.1.0"
+version = "0.0.1"
 entry = "src/verglas.hln"
 opt = 2
 nogc = true
