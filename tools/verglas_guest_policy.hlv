@@ -1,7 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 buntatoes
 #
-# HVGM guest policy check for Verglas upscaling extent and Fast-RT probe caps.
+# HVGM v1 guest policy check for Verglas upscaling extents and Fast-RT caps.
+#
+# Entry convention (HVGM r1..r4 -> r0):
+#   r1 = out_w   (output width in pixels, 64..16384)
+#   r2 = out_h   (output height in pixels, 64..16384)
+#   r3 = probes  (cascaded SH probe count, 0..20480)
+#   r4 = bounces (ray bounce count, 0..4)
+#   r0 = 1 if accepted, 0 if rejected (default zeroed registers fail closed).
+#
+# Fast-RT bounces == 0 policy (aligned with PtMode.off / verglas_pt_quality_params(0)):
+#   - bounces == 0 is accepted ONLY when probes == 0 (PtMode.off: Fast-RT disabled).
+#   - bounces == 0 with probes > 0 is rejected (GI probes require active ray bounces).
+#   - bounces in 1..4 is accepted with probes == 0 (RT shadows/reflections without
+#     GI probe volume) or probes in 1..20480 (full cascaded SH probe volume).
 
 def check_render_policy(out_w: I64, out_h: I64, probes: I64, bounces: I64) -> I64
   if out_w < 64 or out_w > 16384 or out_h < 64 or out_h > 16384
@@ -13,15 +26,18 @@ def check_render_policy(out_w: I64, out_h: I64, probes: I64, bounces: I64) -> I6
   if out_w > out_h * 16 or out_h > out_w * 16
     return 0
   end
-  if probes < 1 or probes > 20480
+  if probes < 0 or probes > 20480
     return 0
   end
-  if bounces < 1 or bounces > 4
+  if bounces < 0 or bounces > 4
+    return 0
+  end
+  if bounces == 0 and probes > 0
     return 0
   end
   1
 end
 
-def main() -> I64
-  check_render_policy(1920, 1080, 20480, 1)
+def main(out_w: I64, out_h: I64, probes: I64, bounces: I64) -> I64
+  check_render_policy(out_w, out_h, probes, bounces)
 end

@@ -1,0 +1,303 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# Automated @[nogc] HVGM v1 guest-policy execution and boundary tests for
+# tools/verglas_guest_policy.hlv (compiled to build/verglas_guest_policy.hvgm).
+
+import "std/test" as t
+import "runtime/hv_types" as hvt
+import "runtime/hv_guest_vm" as gvm
+
+extern "C" def fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[Void]?
+extern "C" def fread(ptr: Ptr[Void], size: Usize, nmemb: Usize, stream: Ptr[Void]) -> Usize
+extern "C" def fclose(stream: Ptr[Void]) -> I32
+extern "C" def getenv(name: Ptr[U8]) -> Ptr[U8]?
+
+struct PolicyRunner
+  vm: gvm.GuestVm
+  layout: gvm.HvgmLayout
+  img: Slice[U8]
+  mem: Slice[U8]
+  shadow: Slice[U64]
+end
+
+@[nogc]
+def policy_image_path() -> Ptr[U8]
+  ov = getenv("VERGLAS_GUEST_POLICY_HVGM")
+  if ov != nil and ov[0] != 0
+    return ov
+  end
+  "build/verglas_guest_policy.hvgm"
+end
+
+@[nogc]
+def load_policy_image(buf: Slice[U8]) -> Usize
+  f = fopen(policy_image_path(), "rb")
+  if f == nil
+    t.fail("failed to open HVGM policy image (expected build/verglas_guest_policy.hvgm)")
+    return 0
+  end
+  n = fread(bitcast[Ptr[Void]](buf.ptr), 1, buf.len, f)
+  _ = fclose(f)
+  t.assert(n >= 32, "HVGM policy image is at least 32 bytes")
+  t.assert(n < buf.len, "HVGM policy image fits in read buffer without truncation")
+  n
+end
+
+@[nogc]
+def init_policy_runner(
+  runner: Ptr[PolicyRunner],
+  img_buf: Slice[U8],
+  mem: Slice[U8],
+  shadow: Slice[U64]
+) -> Void
+  n = load_policy_image(img_buf)
+  img = img_buf.slice(0, n)
+
+  runner.vm = gvm.GuestVm.zero()
+  runner.layout = gvm.HvgmLayout.zero()
+  runner.img = img
+  runner.mem = mem
+  runner.shadow = shadow
+
+  verr = gvm.verify_hvgm(img, &runner.layout)
+  t.assert_eq_u64(verr.to_u16.to_u64, gvm.VmVerifyErr.ok.to_u16.to_u64, "verify_hvgm succeeds")
+  t.assert_eq_u64(runner.layout.header.version.to_u64, 1, "HVGM version 1")
+  t.assert_eq_u64(runner.layout.header.entry_pc.to_u64, 0, "HVGM entry_pc == 0")
+
+  pol = gvm.default_policy()
+  pol.max_mem_bytes = 8192
+  pol.allowed_caps = 0
+  pol.max_host_calls = 0
+  init_err = gvm.vm_init(&runner.vm, img, &pol, mem, shadow, &runner.layout)
+  t.assert_eq_u64(init_err.to_u16.to_u64, gvm.VmVerifyErr.ok.to_u16.to_u64, "vm_init succeeds")
+end
+
+@[nogc]
+def eval_policy(
+  runner: Ptr[PolicyRunner],
+  out_w: I64,
+  out_h: I64,
+  probes: I64,
+  bounces: I64,
+  orig: hvt.Origin
+) -> I64
+  gvm.vm_reset(&runner.vm, runner.mem, runner.shadow)
+  t1 = gvm.vm_set_reg(&runner.vm, 1, out_w, orig, 0, 0)
+  t2 = gvm.vm_set_reg(&runner.vm, 2, out_h, orig, 0, 0)
+  t3 = gvm.vm_set_reg(&runner.vm, 3, probes, orig, 0, 0)
+  t4 = gvm.vm_set_reg(&runner.vm, 4, bounces, orig, 0, 0)
+  t.assert_eq_u64(t1.to_u16.to_u64, gvm.VmTrap.none.to_u16.to_u64, "set_reg(r1) ok")
+  t.assert_eq_u64(t2.to_u16.to_u64, gvm.VmTrap.none.to_u16.to_u64, "set_reg(r2) ok")
+  t.assert_eq_u64(t3.to_u16.to_u64, gvm.VmTrap.none.to_u16.to_u64, "set_reg(r3) ok")
+  t.assert_eq_u64(t4.to_u16.to_u64, gvm.VmTrap.none.to_u16.to_u64, "set_reg(r4) ok")
+
+  st = gvm.vm_step_until_trap(&runner.vm, runner.img, runner.mem, runner.shadow)
+  t.assert_eq_u64(st.to_u8.to_u64, gvm.VmStatus.halted.to_u8.to_u64, "policy guest halted cleanly")
+  t.assert_eq_u64(runner.vm.trap.to_u16.to_u64, gvm.VmTrap.none.to_u16.to_u64, "policy guest produced no trap")
+  runner.vm.halt_value
+end
+
+@[nogc]
+def assert_policy(
+  runner: Ptr[PolicyRunner],
+  out_w: I64,
+  out_h: I64,
+  probes: I64,
+  bounces: I64,
+  expected: I64,
+  label: String
+) -> Void
+  got = eval_policy(runner, out_w, out_h, probes, bounces, hvt.Origin.trusted)
+  t.assert_eq_i64(got, expected, label)
+end
+
+@[nogc]
+def test_guest_policy_verify_and_fail_closed_defaults() -> Void
+  with_arena(131072) do |a|
+    img_buf = a.alloc_slice[U8](8192)
+    mem = a.alloc_slice[U8](8192)
+    shadow = a.alloc_slice[U64](8192)
+    runner = PolicyRunner.zero()
+    init_policy_runner(&runner, img_buf, mem, shadow)
+
+    # Default zeroed registers (r1..r4 == 0) must fail closed (reject).
+    gvm.vm_reset(&runner.vm, runner.mem, runner.shadow)
+    st = gvm.vm_step_until_trap(&runner.vm, runner.img, runner.mem, runner.shadow)
+    t.assert_eq_u64(st.to_u8.to_u64, gvm.VmStatus.halted.to_u8.to_u64, "zeroed isolate halts")
+    t.assert_eq_i64(runner.vm.halt_value, 0, "zeroed registers fail closed")
+
+    # Standard 1080p active Fast-RT configuration passes.
+    assert_policy(&runner, 1920, 1080, 20480, 1, 1, "1920x1080 probes=20480 bounces=1 accepted")
+
+    # Flipping one bit in the compiled HVGM bytecode must fail BLAKE3 verification.
+    if runner.img.len > 32
+      img_buf[32] = img_buf[32] ^ 0x01
+      bad_layout = gvm.HvgmLayout.zero()
+      verr = gvm.verify_hvgm(runner.img, &bad_layout)
+      t.assert_eq_u64(verr.to_u16.to_u64, gvm.VmVerifyErr.bad_hash.to_u16.to_u64, "tampered HVGM rejected with bad_hash")
+    end
+  end
+end
+
+@[nogc]
+def test_guest_policy_dimension_boundaries() -> Void
+  with_arena(131072) do |a|
+    img_buf = a.alloc_slice[U8](8192)
+    mem = a.alloc_slice[U8](8192)
+    shadow = a.alloc_slice[U64](8192)
+    runner = PolicyRunner.zero()
+    init_policy_runner(&runner, img_buf, mem, shadow)
+
+    # out_w boundaries: 0, 63 (reject), 64 (accept), 16384 (accept), 16385 (reject)
+    assert_policy(&runner, 0, 64, 20480, 1, 0, "out_w=0 rejected")
+    assert_policy(&runner, 63, 64, 20480, 1, 0, "out_w=63 rejected")
+    assert_policy(&runner, 63, 1080, 20480, 1, 0, "out_w=63 x 1080 rejected")
+    assert_policy(&runner, 64, 64, 20480, 1, 1, "out_w=64 x 64 accepted")
+    assert_policy(&runner, 16384, 1024, 20480, 1, 1, "out_w=16384 x 1024 accepted")
+    assert_policy(&runner, 16384, 8192, 20480, 1, 1, "out_w=16384 x 8192 accepted")
+    assert_policy(&runner, 16385, 8192, 20480, 1, 0, "out_w=16385 x 8192 rejected")
+    assert_policy(&runner, 16385, 1080, 20480, 1, 0, "out_w=16385 x 1080 rejected")
+
+    # out_h boundaries: 0, 63 (reject), 64 (accept), 8192 (accept), 16384 (accept), 16385 (reject)
+    assert_policy(&runner, 64, 0, 20480, 1, 0, "out_h=0 rejected")
+    assert_policy(&runner, 64, 63, 20480, 1, 0, "out_h=63 rejected")
+    assert_policy(&runner, 1024, 63, 20480, 1, 0, "1024 x out_h=63 rejected")
+    assert_policy(&runner, 1024, 64, 20480, 1, 1, "1024 x out_h=64 accepted")
+    assert_policy(&runner, 8192, 8192, 20480, 1, 1, "8192 x out_h=8192 accepted")
+    assert_policy(&runner, 1024, 16384, 20480, 1, 1, "1024 x out_h=16384 accepted")
+    assert_policy(&runner, 8192, 16384, 20480, 1, 1, "8192 x out_h=16384 accepted")
+    assert_policy(&runner, 8192, 16385, 20480, 1, 0, "8192 x out_h=16385 rejected")
+    assert_policy(&runner, 1920, 16385, 20480, 1, 0, "1920 x out_h=16385 rejected")
+  end
+end
+
+@[nogc]
+def test_guest_policy_pixel_budget_boundaries() -> Void
+  with_arena(131072) do |a|
+    img_buf = a.alloc_slice[U8](8192)
+    mem = a.alloc_slice[U8](8192)
+    shadow = a.alloc_slice[U64](8192)
+    runner = PolicyRunner.zero()
+    init_policy_runner(&runner, img_buf, mem, shadow)
+
+    # Max pixel budget is 16384 * 8192 = 134,217,728 pixels.
+    assert_policy(&runner, 16384, 8192, 20480, 1, 1, "16384x8192 exact pixel budget accepted")
+    assert_policy(&runner, 16384, 8193, 20480, 1, 0, "16384x8193 exceeds pixel budget")
+    assert_policy(&runner, 8192, 16384, 20480, 1, 1, "8192x16384 exact pixel budget accepted")
+    assert_policy(&runner, 8193, 16384, 20480, 1, 0, "8193x16384 exceeds pixel budget")
+
+    # Square budget threshold: 11585^2 = 134,212,225 <= budget; 11586^2 = 134,235,396 > budget.
+    assert_policy(&runner, 11585, 11585, 20480, 1, 1, "11585x11585 within pixel budget accepted")
+    assert_policy(&runner, 11586, 11586, 20480, 1, 0, "11586x11586 exceeds pixel budget")
+    assert_policy(&runner, 16384, 16384, 20480, 1, 0, "16384x16384 exceeds pixel budget")
+  end
+end
+
+@[nogc]
+def test_guest_policy_aspect_ratio_boundaries() -> Void
+  with_arena(131072) do |a|
+    img_buf = a.alloc_slice[U8](8192)
+    mem = a.alloc_slice[U8](8192)
+    shadow = a.alloc_slice[U64](8192)
+    runner = PolicyRunner.zero()
+    init_policy_runner(&runner, img_buf, mem, shadow)
+
+    # Wide orientation: <= 16:1 accepted, > 16:1 rejected.
+    assert_policy(&runner, 1024, 64, 20480, 1, 1, "1024x64 exact 16:1 wide accepted")
+    assert_policy(&runner, 1025, 64, 20480, 1, 0, "1025x64 over 16:1 wide rejected")
+    assert_policy(&runner, 16384, 1024, 20480, 1, 1, "16384x1024 exact 16:1 wide accepted")
+    assert_policy(&runner, 16384, 1023, 20480, 1, 0, "16384x1023 over 16:1 wide rejected")
+
+    # Tall orientation: <= 1:16 accepted, > 1:16 rejected.
+    assert_policy(&runner, 64, 1024, 20480, 1, 1, "64x1024 exact 1:16 tall accepted")
+    assert_policy(&runner, 64, 1025, 20480, 1, 0, "64x1025 over 1:16 tall rejected")
+    assert_policy(&runner, 1024, 16384, 20480, 1, 1, "1024x16384 exact 1:16 tall accepted")
+    assert_policy(&runner, 1023, 16384, 20480, 1, 0, "1023x16384 over 1:16 tall rejected")
+  end
+end
+
+@[nogc]
+def test_guest_policy_probe_and_bounce_boundaries() -> Void
+  with_arena(131072) do |a|
+    img_buf = a.alloc_slice[U8](8192)
+    mem = a.alloc_slice[U8](8192)
+    shadow = a.alloc_slice[U64](8192)
+    runner = PolicyRunner.zero()
+    init_policy_runner(&runner, img_buf, mem, shadow)
+
+    # PtMode.off: bounces == 0 is allowed ONLY when probes == 0.
+    assert_policy(&runner, 1920, 1080, 0, 0, 1, "PtMode.off: probes=0 bounces=0 accepted")
+    assert_policy(&runner, 64, 64, 0, 0, 1, "PtMode.off at min extent: probes=0 bounces=0 accepted")
+    assert_policy(&runner, 1920, 1080, 1, 0, 0, "probes=1 bounces=0 rejected")
+    assert_policy(&runner, 1920, 1080, 20480, 0, 0, "probes=20480 bounces=0 rejected")
+
+    # Active Fast-RT without GI probe volume: probes == 0 with bounces in 1..4.
+    assert_policy(&runner, 1920, 1080, 0, 1, 1, "probes=0 bounces=1 accepted")
+    assert_policy(&runner, 1920, 1080, 0, 4, 1, "probes=0 bounces=4 accepted")
+    assert_policy(&runner, 1920, 1080, 0, 5, 0, "probes=0 bounces=5 rejected")
+
+    # Active Fast-RT with cascaded SH probe volume: probes in 1..20480, bounces in 1..4.
+    assert_policy(&runner, 1920, 1080, 1, 1, 1, "probes=1 bounces=1 accepted")
+    assert_policy(&runner, 1920, 1080, 1, 4, 1, "probes=1 bounces=4 accepted")
+    assert_policy(&runner, 1920, 1080, 20480, 1, 1, "probes=20480 bounces=1 accepted")
+    assert_policy(&runner, 1920, 1080, 20480, 2, 1, "probes=20480 bounces=2 accepted")
+    assert_policy(&runner, 1920, 1080, 20480, 3, 1, "probes=20480 bounces=3 accepted")
+    assert_policy(&runner, 1920, 1080, 20480, 4, 1, "probes=20480 bounces=4 accepted")
+
+    # Exceeding probe or bounce upper bounds.
+    assert_policy(&runner, 1920, 1080, 20481, 1, 0, "probes=20481 bounces=1 rejected")
+    assert_policy(&runner, 1920, 1080, 20481, 0, 0, "probes=20481 bounces=0 rejected")
+    assert_policy(&runner, 1920, 1080, 20480, 5, 0, "probes=20480 bounces=5 rejected")
+    assert_policy(&runner, 1920, 1080, 1, 5, 0, "probes=1 bounces=5 rejected")
+  end
+end
+
+@[nogc]
+def test_guest_policy_negative_inputs_and_provenance() -> Void
+  with_arena(131072) do |a|
+    img_buf = a.alloc_slice[U8](8192)
+    mem = a.alloc_slice[U8](8192)
+    shadow = a.alloc_slice[U64](8192)
+    runner = PolicyRunner.zero()
+    init_policy_runner(&runner, img_buf, mem, shadow)
+
+    # Negative and extreme I64 inputs on every parameter must be rejected cleanly.
+    i64_min: I64 = -9223372036854775807 - 1
+    i64_max: I64 = 9223372036854775807
+    assert_policy(&runner, -1, 1080, 20480, 1, 0, "out_w=-1 rejected")
+    assert_policy(&runner, -1920, 1080, 20480, 1, 0, "out_w=-1920 rejected")
+    assert_policy(&runner, i64_min, 1080, 20480, 1, 0, "out_w=I64_MIN rejected")
+    assert_policy(&runner, i64_max, 1080, 20480, 1, 0, "out_w=I64_MAX rejected")
+    assert_policy(&runner, 1920, -1, 20480, 1, 0, "out_h=-1 rejected")
+    assert_policy(&runner, 1920, -1080, 20480, 1, 0, "out_h=-1080 rejected")
+    assert_policy(&runner, 1920, i64_min, 20480, 1, 0, "out_h=I64_MIN rejected")
+    assert_policy(&runner, 1920, i64_max, 20480, 1, 0, "out_h=I64_MAX rejected")
+    assert_policy(&runner, 1920, 1080, -1, 1, 0, "probes=-1 bounces=1 rejected")
+    assert_policy(&runner, 1920, 1080, -1, 0, 0, "probes=-1 bounces=0 rejected")
+    assert_policy(&runner, 1920, 1080, i64_min, 1, 0, "probes=I64_MIN rejected")
+    assert_policy(&runner, 1920, 1080, i64_max, 1, 0, "probes=I64_MAX rejected")
+    assert_policy(&runner, 1920, 1080, 0, -1, 0, "probes=0 bounces=-1 rejected")
+    assert_policy(&runner, 1920, 1080, 20480, -1, 0, "probes=20480 bounces=-1 rejected")
+    assert_policy(&runner, 1920, 1080, 0, i64_min, 0, "bounces=I64_MIN rejected")
+    assert_policy(&runner, 1920, 1080, 0, i64_max, 0, "bounces=I64_MAX rejected")
+    assert_policy(&runner, -1, -1, -1, -1, 0, "all negative inputs rejected")
+
+    # Untrusted provenance inputs propagate taint into halt_tag without laundering.
+    acc = eval_policy(&runner, 1920, 1080, 0, 0, hvt.Origin.net_untrusted)
+    t.assert_eq_i64(acc, 1, "untrusted valid PtMode.off returns 1")
+    t.assert_eq_u64(
+      gvm.tag_origin(runner.vm.halt_tag).to_u8.to_u64,
+      hvt.Origin.net_untrusted.to_u8.to_u64,
+      "untrusted origin preserved on accept"
+    )
+
+    rej = eval_policy(&runner, 1920, 1080, 1, 0, hvt.Origin.net_untrusted)
+    t.assert_eq_i64(rej, 0, "untrusted invalid probes=1 bounces=0 returns 0")
+    t.assert_eq_u64(
+      gvm.tag_origin(runner.vm.halt_tag).to_u8.to_u64,
+      hvt.Origin.net_untrusted.to_u8.to_u64,
+      "untrusted origin preserved on reject"
+    )
+  end
+end

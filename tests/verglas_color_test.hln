@@ -1,0 +1,291 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# Unit tests for src/verglas_color.hln: sRGB (IEC 61966-2-1), Rec. 709 <-> 2020
+# (ITU-R BT.709 / BT.2020), SMPTE ST 2084 PQ across [0, 10000] nits, Reinhard
+# (2002) mapping & inverse, and NaN / +-Inf / negative input guards.
+
+import "std/test" as t
+import "verglas_color" as vc
+
+def abs_f64(x: F64) -> F64
+  if x < 0.0 return -x end
+  x
+end
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+def nan_f32() -> F32
+  bitcast[F32](0x7FC00000.to_u32)
+end
+
+def pos_inf_f32() -> F32
+  bitcast[F32](0x7F800000.to_u32)
+end
+
+def neg_inf_f32() -> F32
+  bitcast[F32](0xFF800000.to_u32)
+end
+
+def nan_f64() -> F64
+  bitcast[F64](0x7FF8000000000000.to_u64)
+end
+
+def pos_inf_f64() -> F64
+  bitcast[F64](0x7FF0000000000000.to_u64)
+end
+
+def neg_inf_f64() -> F64
+  bitcast[F64](0xFFF0000000000000.to_u64)
+end
+
+def test_freestanding_math_primitives() -> Void
+  # ln/exp round-trip across wide positive range
+  t.assert(abs_f64(vc.vcolor_ln_f64(1.0)) < 0.000000000001, "ln(1) == 0")
+  t.assert(abs_f64(vc.vcolor_exp_f64(0.0) - 1.0) < 0.000000000001, "exp(0) == 1")
+  t.assert(abs_f64(vc.vcolor_exp_f64(vc.vcolor_ln_f64(10000.0)) - 10000.0) < 0.00000001, "exp(ln(10000))")
+  t.assert(abs_f64(vc.vcolor_exp_f64(vc.vcolor_ln_f64(0.0001)) - 0.0001) < 0.000000000001, "exp(ln(1e-4))")
+  t.assert(abs_f64(vc.vcolor_pow_f64(2.0, 10.0) - 1024.0) < 0.000000001, "2^10 == 1024")
+  t.assert(abs_f64(vc.vcolor_pow_f64(0.5, 2.4) - 0.1894645708) < 0.0000001, "0.5^2.4")
+  t.assert(abs_f64(vc.vcolor_sqrt_f64(10000.0) - 100.0) < 0.0000000001, "sqrt(10000) == 100")
+
+  # Guards on NaN, +-Inf, negative
+  t.assert(vc.vcolor_ln_f64(nan_f64()) == 0.0, "ln(NaN) == 0")
+  t.assert(vc.vcolor_ln_f64(pos_inf_f64()) == 0.0, "ln(+Inf) == 0")
+  t.assert(vc.vcolor_ln_f64(neg_inf_f64()) == 0.0, "ln(-Inf) == 0")
+  t.assert(vc.vcolor_ln_f64(-2.0) == 0.0, "ln(-2) == 0")
+  t.assert(vc.vcolor_exp_f64(nan_f64()) == 0.0, "exp(NaN) == 0")
+  t.assert(vc.vcolor_exp_f64(neg_inf_f64()) == 0.0, "exp(-Inf) == 0")
+  t.assert(vc.vcolor_f64_is_finite(vc.vcolor_exp_f64(pos_inf_f64())), "exp(+Inf) finite")
+  t.assert(vc.vcolor_pow_f64(-1.0, 0.5) == 0.0, "pow(-1, 0.5) == 0")
+  t.assert(vc.vcolor_pow_f64(nan_f64(), 2.0) == 0.0, "pow(NaN, 2) == 0")
+  t.assert(vc.vcolor_pow_f64(2.0, nan_f64()) == 0.0, "pow(2, NaN) == 0")
+  t.assert(vc.vcolor_pow_f32(neg_inf_f32(), 2.0.to_f32) == 0.0.to_f32, "pow_f32(-Inf, 2) == 0")
+end
+
+def test_srgb_eotf_oetf_and_guards() -> Void
+  # Standard IEC 61966-2-1 control points
+  t.assert(abs_f64(vc.vcolor_srgb_eotf_f64(0.0)) < 0.000000000001, "srgb eotf 0")
+  t.assert(abs_f64(vc.vcolor_srgb_eotf_f64(1.0) - 1.0) < 0.000000000001, "srgb eotf 1")
+  t.assert(abs_f64(vc.vcolor_srgb_eotf_f64(0.5) - 0.21404114048223255) < 0.000000001, "srgb eotf 0.5")
+  t.assert(abs_f64(vc.vcolor_srgb_oetf_f64(0.21404114048223255) - 0.5) < 0.000000001, "srgb oetf 0.214")
+  t.assert(abs_f64(vc.vcolor_srgb_eotf_f64(0.04045) - 0.04045 / 12.92) < 0.000000000001, "srgb linear segment")
+
+  # Dense round-trip sweep over [0, 1] (< 1e-4)
+  i: U32 = 0
+  while i <= 1000
+    x = i.to_f64 / 1000.0
+    rt_lin = vc.vcolor_srgb_eotf_f64(vc.vcolor_srgb_oetf_f64(x))
+    rt_srgb = vc.vcolor_srgb_oetf_f64(vc.vcolor_srgb_eotf_f64(x))
+    t.assert(abs_f64(rt_lin - x) < 0.0001, "srgb f64 linear round-trip < 1e-4")
+    t.assert(abs_f64(rt_srgb - x) < 0.0001, "srgb f64 encoded round-trip < 1e-4")
+
+    xf = x.to_f32
+    rt_f32 = vc.vcolor_srgb_eotf(vc.vcolor_srgb_oetf(xf))
+    t.assert(abs_f32(rt_f32 - xf) < 0.0001.to_f32, "srgb f32 linear round-trip < 1e-4")
+    i += 1
+  end
+
+  # RGB struct round-trip
+  rgb = vc.VerglasColorRgb { r: 0.18.to_f32, g: 0.52.to_f32, b: 0.91.to_f32 }
+  rgb_rt = vc.vcolor_srgb_eotf_rgb(vc.vcolor_srgb_oetf_rgb(rgb))
+  t.assert(abs_f32(rgb_rt.r - rgb.r) < 0.0001.to_f32, "srgb rgb R rt")
+  t.assert(abs_f32(rgb_rt.g - rgb.g) < 0.0001.to_f32, "srgb rgb G rt")
+  t.assert(abs_f32(rgb_rt.b - rgb.b) < 0.0001.to_f32, "srgb rgb B rt")
+
+  # NaN, +-Inf, negative, >1 guards
+  t.assert(vc.vcolor_srgb_eotf(nan_f32()) == 0.0.to_f32, "srgb eotf NaN -> 0")
+  t.assert(vc.vcolor_srgb_eotf(neg_inf_f32()) == 0.0.to_f32, "srgb eotf -Inf -> 0")
+  t.assert(vc.vcolor_srgb_eotf(pos_inf_f32()) == 1.0.to_f32, "srgb eotf +Inf -> 1")
+  t.assert(vc.vcolor_srgb_eotf(-0.25.to_f32) == 0.0.to_f32, "srgb eotf neg -> 0")
+  t.assert(vc.vcolor_srgb_oetf(nan_f32()) == 0.0.to_f32, "srgb oetf NaN -> 0")
+  t.assert(vc.vcolor_srgb_oetf(neg_inf_f32()) == 0.0.to_f32, "srgb oetf -Inf -> 0")
+  t.assert(vc.vcolor_srgb_oetf(pos_inf_f32()) == 1.0.to_f32, "srgb oetf +Inf -> 1")
+  t.assert(vc.vcolor_srgb_oetf(-5.0.to_f32) == 0.0.to_f32, "srgb oetf neg -> 0")
+end
+
+def test_rec709_rec2020_conversion_and_roundtrip() -> Void
+  # D65 white invariance at 1.0 and 10000.0 nits
+  w1 = vc.VerglasColorRgb { r: 1.0.to_f32, g: 1.0.to_f32, b: 1.0.to_f32 }
+  w1_2020 = vc.vcolor_rec709_to_rec2020(w1)
+  t.assert(abs_f32(w1_2020.r - 1.0.to_f32) < 0.00001.to_f32, "D65 white 709->2020 R")
+  t.assert(abs_f32(w1_2020.g - 1.0.to_f32) < 0.00001.to_f32, "D65 white 709->2020 G")
+  t.assert(abs_f32(w1_2020.b - 1.0.to_f32) < 0.00001.to_f32, "D65 white 709->2020 B")
+
+  w10k = vc.VerglasColorRgb { r: 10000.0.to_f32, g: 10000.0.to_f32, b: 10000.0.to_f32 }
+  w10k_rt = vc.vcolor_rec2020_to_rec709(vc.vcolor_rec709_to_rec2020(w10k))
+  t.assert(abs_f32(w10k_rt.r - 10000.0.to_f32) / 10000.0.to_f32 < 0.00001.to_f32, "10000 nit white rt R")
+  t.assert(abs_f32(w10k_rt.g - 10000.0.to_f32) / 10000.0.to_f32 < 0.00001.to_f32, "10000 nit white rt G")
+  t.assert(abs_f32(w10k_rt.b - 10000.0.to_f32) / 10000.0.to_f32 < 0.00001.to_f32, "10000 nit white rt B")
+
+  # Reference BT.709 red primary -> BT.2020 and luminance conservation
+  red709 = vc.VerglasColorRgb { r: 1.0.to_f32, g: 0.0.to_f32, b: 0.0.to_f32 }
+  red2020 = vc.vcolor_rec709_to_rec2020(red709)
+  t.assert(abs_f32(red2020.r - 0.6274039.to_f32) < 0.00001.to_f32, "709 red -> 2020 R")
+  t.assert(abs_f32(red2020.g - 0.0690973.to_f32) < 0.00001.to_f32, "709 red -> 2020 G")
+  t.assert(abs_f32(red2020.b - 0.0163914.to_f32) < 0.00001.to_f32, "709 red -> 2020 B")
+  l709 = vc.vcolor_luma_rec709(red709)
+  l2020 = vc.vcolor_luma_rec2020(red2020)
+  t.assert(abs_f32(l709 - l2020) < 0.00001.to_f32, "709->2020 preserves D65 luminance")
+
+  # Sweep Rec. 709 -> Rec. 2020 -> Rec. 709 across [0, 10000] nits
+  scales = StaticArray[F32, 9].zero()
+  scales[0] = 0.0.to_f32
+  scales[1] = 0.01.to_f32
+  scales[2] = 0.18.to_f32
+  scales[3] = 1.0.to_f32
+  scales[4] = 10.0.to_f32
+  scales[5] = 100.0.to_f32
+  scales[6] = 1000.0.to_f32
+  scales[7] = 4000.0.to_f32
+  scales[8] = 10000.0.to_f32
+  si: Usize = 0
+  while si < 9
+    s = scales[si]
+    c = vc.VerglasColorRgb { r: s * 0.85.to_f32, g: s * 0.42.to_f32, b: s * 0.19.to_f32 }
+    rt = vc.vcolor_rec2020_to_rec709(vc.vcolor_rec709_to_rec2020(c))
+    denom = s
+    if denom < 1.0.to_f32 denom = 1.0.to_f32 end
+    t.assert(abs_f32(rt.r - c.r) / denom < 0.0001.to_f32, "709<->2020 R rel err < 1e-4")
+    t.assert(abs_f32(rt.g - c.g) / denom < 0.0001.to_f32, "709<->2020 G rel err < 1e-4")
+    t.assert(abs_f32(rt.b - c.b) / denom < 0.0001.to_f32, "709<->2020 B rel err < 1e-4")
+    si += 1
+  end
+
+  # Out-of-gamut BT.2020 primary: clamped stays non-negative, unclamped preserves signed excursion
+  pure2020_g = vc.VerglasColorRgb { r: 0.0.to_f32, g: 1.0.to_f32, b: 0.0.to_f32 }
+  clamped = vc.vcolor_rec2020_to_rec709(pure2020_g)
+  unclamped = vc.vcolor_rec2020_to_rec709_unclamped(pure2020_g)
+  t.assert(clamped.r == 0.0.to_f32 && clamped.b == 0.0.to_f32 && clamped.g > 1.0.to_f32, "2020->709 clamped non-negative")
+  t.assert(unclamped.r < 0.0.to_f32 && unclamped.b < 0.0.to_f32, "2020->709 unclamped keeps negative OOG")
+
+  # NaN / +-Inf / negative guards
+  bad = vc.VerglasColorRgb { r: nan_f32(), g: neg_inf_f32(), b: pos_inf_f32() }
+  out_709_2020 = vc.vcolor_rec709_to_rec2020(bad)
+  out_2020_709 = vc.vcolor_rec2020_to_rec709(bad)
+  t.assert(vc.vcolor_f32_is_finite(out_709_2020.r) && vc.vcolor_f32_is_finite(out_709_2020.g) && vc.vcolor_f32_is_finite(out_709_2020.b), "709->2020 bad finite")
+  t.assert(vc.vcolor_f32_is_finite(out_2020_709.r) && vc.vcolor_f32_is_finite(out_2020_709.g) && vc.vcolor_f32_is_finite(out_2020_709.b), "2020->709 bad finite")
+  neg = vc.VerglasColorRgb { r: -10.0.to_f32, g: -0.5.to_f32, b: -1000.0.to_f32 }
+  out_neg = vc.vcolor_rec709_to_rec2020(neg)
+  t.assert(out_neg.r == 0.0.to_f32 && out_neg.g == 0.0.to_f32 && out_neg.b == 0.0.to_f32, "709->2020 neg -> 0")
+end
+
+def test_smpte_st2084_pq_roundtrip_0_to_10000_nits() -> Void
+  # Standard SMPTE ST 2084 reference points
+  t.assert(vc.vcolor_pq_oetf_f64(0.0) == 0.0, "PQ(0 nits) == 0")
+  t.assert(vc.vcolor_pq_oetf_f64(10000.0) == 1.0, "PQ(10000 nits) == 1")
+  t.assert(vc.vcolor_pq_eotf_f64(0.0) == 0.0, "PQ^-1(0) == 0 nits")
+  t.assert(vc.vcolor_pq_eotf_f64(1.0) == 10000.0, "PQ^-1(1) == 10000 nits")
+  t.assert(abs_f64(vc.vcolor_pq_oetf_f64(100.0) - 0.5080784215) < 0.000001, "PQ(100 nits) ~= 0.508078")
+  t.assert(abs_f64(vc.vcolor_pq_oetf_f64(1000.0) - 0.7518270962) < 0.000001, "PQ(1000 nits) ~= 0.751827")
+  t.assert(abs_f64(vc.vcolor_pq_oetf_f64(4000.0) - 0.9025723933) < 0.000001, "PQ(4000 nits) ~= 0.902572")
+
+  # Dense sweep across [0, 10000] nits (both linear and low-nit log-like samples)
+  prev_pq: F64 = -1.0
+  i: U32 = 0
+  while i <= 2000
+    # Cubic spacing concentrates extra density near 0..100 nits while spanning all the way to 10000.
+    u = i.to_f64 / 2000.0
+    nits = 10000.0 * u * u * u
+    pq = vc.vcolor_pq_oetf_f64(nits)
+    t.assert(pq >= prev_pq, "PQ OETF monotonic")
+    prev_pq = pq
+
+    # F64 raw nit round-trip error < 1e-4 nits across the entire [0, 10000] nit range
+    nits_rt = vc.vcolor_pq_eotf_f64(pq)
+    t.assert(abs_f64(nits_rt - nits) < 0.0001, "PQ F64 raw nit round-trip < 1e-4")
+
+    # F32 normalized [0, 1] round-trip error < 1e-4 across [0, 10000] nits
+    norm_in = (nits / 10000.0).to_f32
+    norm_rt = vc.vcolor_pq_eotf_norm(vc.vcolor_pq_oetf_norm(norm_in))
+    t.assert(abs_f32(norm_rt - norm_in) < 0.0001.to_f32, "PQ F32 normalized round-trip < 1e-4")
+
+    # F32 relative nit round-trip error < 1e-4 across [0, 10000] nits
+    nf = nits.to_f32
+    nf_rt = vc.vcolor_pq_eotf(vc.vcolor_pq_oetf(nf))
+    denom = nf
+    if denom < 1.0.to_f32 denom = 1.0.to_f32 end
+    t.assert(abs_f32(nf_rt - nf) / denom < 0.0001.to_f32, "PQ F32 relative nit round-trip < 1e-4")
+
+    # PQ signal -> nits -> PQ signal round-trip < 1e-4
+    uf = u.to_f32
+    pq_rt = vc.vcolor_pq_oetf(vc.vcolor_pq_eotf(uf))
+    t.assert(abs_f32(pq_rt - uf) < 0.0001.to_f32, "PQ F32 signal round-trip < 1e-4")
+    i += 1
+  end
+
+  # RGB helper round-trip
+  hdr = vc.VerglasColorRgb { r: 0.5.to_f32, g: 250.0.to_f32, b: 4000.0.to_f32 }
+  hdr_rt = vc.vcolor_pq_eotf_rgb(vc.vcolor_pq_oetf_rgb(hdr))
+  t.assert(abs_f32(hdr_rt.r - hdr.r) < 0.0001.to_f32, "PQ RGB R rt")
+  t.assert(abs_f32(hdr_rt.g - hdr.g) / 250.0.to_f32 < 0.0001.to_f32, "PQ RGB G rt")
+  t.assert(abs_f32(hdr_rt.b - hdr.b) / 4000.0.to_f32 < 0.0001.to_f32, "PQ RGB B rt")
+
+  # NaN / +-Inf / negative / out-of-range guards
+  t.assert(vc.vcolor_pq_oetf(nan_f32()) == 0.0.to_f32, "PQ oetf NaN -> 0")
+  t.assert(vc.vcolor_pq_oetf(neg_inf_f32()) == 0.0.to_f32, "PQ oetf -Inf -> 0")
+  t.assert(vc.vcolor_pq_oetf(pos_inf_f32()) == 1.0.to_f32, "PQ oetf +Inf -> 1")
+  t.assert(vc.vcolor_pq_oetf(-100.0.to_f32) == 0.0.to_f32, "PQ oetf neg -> 0")
+  t.assert(vc.vcolor_pq_oetf(50000.0.to_f32) == 1.0.to_f32, "PQ oetf >10000 -> 1")
+  t.assert(vc.vcolor_pq_eotf(nan_f32()) == 0.0.to_f32, "PQ eotf NaN -> 0")
+  t.assert(vc.vcolor_pq_eotf(neg_inf_f32()) == 0.0.to_f32, "PQ eotf -Inf -> 0")
+  t.assert(vc.vcolor_pq_eotf(pos_inf_f32()) == 10000.0.to_f32, "PQ eotf +Inf -> 10000")
+  t.assert(vc.vcolor_pq_eotf(-0.5.to_f32) == 0.0.to_f32, "PQ eotf neg -> 0")
+  t.assert(vc.vcolor_pq_eotf(1.5.to_f32) == 10000.0.to_f32, "PQ eotf >1 -> 10000")
+end
+
+def test_reinhard_2002_mapping_inverse_and_guards() -> Void
+  # Standard Reinhard reference values
+  t.assert(vc.vcolor_reinhard_map_f64(0.0) == 0.0, "Reinhard(0) == 0")
+  t.assert(abs_f64(vc.vcolor_reinhard_map_f64(1.0) - 0.5) < 0.000000000001, "Reinhard(1) == 0.5")
+  t.assert(abs_f64(vc.vcolor_reinhard_map_f64(3.0) - 0.75) < 0.000000000001, "Reinhard(3) == 0.75")
+
+  # Round-trip across [0, 10000] nits in F64 (< 1e-4 absolute nits!) and extended Reinhard
+  i: U32 = 0
+  while i <= 1000
+    u = i.to_f64 / 1000.0
+    nits = 10000.0 * u * u
+    m = vc.vcolor_reinhard_map_f64(nits)
+    rt = vc.vcolor_reinhard_inv_f64(m)
+    t.assert(abs_f64(rt - nits) < 0.0001, "Reinhard F64 round-trip < 1e-4 across [0, 10000]")
+
+    me = vc.vcolor_reinhard_ext_map_f64(nits, 10000.0)
+    rte = vc.vcolor_reinhard_ext_inv_f64(me, 10000.0)
+    t.assert(abs_f64(rte - nits) < 0.0001, "Extended Reinhard F64 round-trip < 1e-4 across [0, 10000]")
+    i += 1
+  end
+
+  # F32 scalar and RGB luminance-preserving round-trip over SDR/HDR working range
+  c = vc.VerglasColorRgb { r: 4.5.to_f32, g: 1.25.to_f32, b: 0.35.to_f32 }
+  cm = vc.vcolor_reinhard_rgb(c)
+  c_rt = vc.vcolor_reinhard_inv_rgb(cm)
+  t.assert(abs_f32(c_rt.r - c.r) < 0.0001.to_f32, "Reinhard RGB R rt")
+  t.assert(abs_f32(c_rt.g - c.g) < 0.0001.to_f32, "Reinhard RGB G rt")
+  t.assert(abs_f32(c_rt.b - c.b) < 0.0001.to_f32, "Reinhard RGB B rt")
+
+  # Extended Reinhard F32 white-point endpoint
+  t.assert(abs_f32(vc.vcolor_reinhard_ext_map(10000.0.to_f32, 10000.0.to_f32) - 1.0.to_f32) < 0.00001.to_f32, "ext Reinhard W->1")
+  t.assert(abs_f32(vc.vcolor_reinhard_ext_inv(1.0.to_f32, 10000.0.to_f32) - 10000.0.to_f32) < 0.001.to_f32, "ext Reinhard inv 1->W")
+
+  # Guards against NaN, +-Inf, negative, and singular y >= 1.0
+  t.assert(vc.vcolor_reinhard_map(nan_f32()) == 0.0.to_f32, "Reinhard map NaN -> 0")
+  t.assert(vc.vcolor_reinhard_map(neg_inf_f32()) == 0.0.to_f32, "Reinhard map -Inf -> 0")
+  t.assert(vc.vcolor_reinhard_map(pos_inf_f32()) == 1.0.to_f32, "Reinhard map +Inf -> 1")
+  t.assert(vc.vcolor_reinhard_map(-3.0.to_f32) == 0.0.to_f32, "Reinhard map neg -> 0")
+  t.assert(vc.vcolor_reinhard_inv(nan_f32()) == 0.0.to_f32, "Reinhard inv NaN -> 0")
+  t.assert(vc.vcolor_reinhard_inv(neg_inf_f32()) == 0.0.to_f32, "Reinhard inv -Inf -> 0")
+  t.assert(vc.vcolor_reinhard_inv(-0.5.to_f32) == 0.0.to_f32, "Reinhard inv neg -> 0")
+  t.assert(vc.vcolor_f32_is_finite(vc.vcolor_reinhard_inv(1.0.to_f32)), "Reinhard inv 1.0 finite")
+  t.assert(vc.vcolor_f32_is_finite(vc.vcolor_reinhard_inv(pos_inf_f32())), "Reinhard inv +Inf finite")
+  t.assert(vc.vcolor_reinhard_inv(1.0.to_f32) == vc.vcolor_hdr_max(), "Reinhard inv 1.0 -> hdr_max")
+  t.assert(vc.vcolor_f32_is_finite(vc.vcolor_reinhard_ext_inv(1.0.to_f32, nan_f32())), "ext Reinhard inv NaN W finite")
+
+  bad_rgb = vc.VerglasColorRgb { r: nan_f32(), g: pos_inf_f32(), b: neg_inf_f32() }
+  bad_m = vc.vcolor_reinhard_rgb(bad_rgb)
+  bad_inv = vc.vcolor_reinhard_inv_rgb(bad_rgb)
+  t.assert(vc.vcolor_f32_is_finite(bad_m.r) && vc.vcolor_f32_is_finite(bad_m.g) && vc.vcolor_f32_is_finite(bad_m.b), "Reinhard RGB bad finite")
+  t.assert(vc.vcolor_f32_is_finite(bad_inv.r) && vc.vcolor_f32_is_finite(bad_inv.g) && vc.vcolor_f32_is_finite(bad_inv.b), "Reinhard inv RGB bad finite")
+end

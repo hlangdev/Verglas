@@ -509,3 +509,546 @@ fn test_verglas_pt_edge_cases_and_hardening() {
 	verglas_pt_sh_eval_irradiance(&pr_poison, 0.0, 1.0, 0.0, unsafe { &rgb_s[0] })
 	assert rgb_s[0] == 0.0 && rgb_s[1] == 0.0 && rgb_s[2] == 0.0
 }
+
+fn make_z_tri(z f32) VerglasPtTri {
+	// CCW triangle in plane z facing +z: (-1,-1,z), (1,-1,z), (0,1,z)
+	return VerglasPtTri{
+		v0:       [f32(-1.0), -1.0, z, 0.0]!
+		e1:       [f32(2.0), 0.0, 0.0, 0.0]!
+		e2:       [f32(1.0), 2.0, 0.0, 0.0]!
+		nrm_area: [f32(0.0), 0.0, 1.0, 2.0]!
+	}
+}
+
+fn write_f32_le_bytes(mut buf []u8, offset int, val f32) {
+	bits := verglas_pt_f32_to_u32_bits(val)
+	buf[offset] = u8(bits & u32(0xff))
+	buf[offset + 1] = u8((bits >> 8) & u32(0xff))
+	buf[offset + 2] = u8((bits >> 16) & u32(0xff))
+	buf[offset + 3] = u8((bits >> 24) & u32(0xff))
+}
+
+fn measure_bvh_stats(nodes &VerglasPtBvhNode, node_cnt u32) (u32, u32) {
+	if node_cnt == 0 {
+		return 0, 0
+	}
+	mut stack_idx := []u32{cap: int(node_cnt)}
+	mut stack_dep := []u32{cap: int(node_cnt)}
+	stack_idx << u32(0)
+	stack_dep << u32(0)
+	mut max_d := u32(0)
+	mut leaf_prims := u32(0)
+	for stack_idx.len > 0 {
+		ni := stack_idx.pop()
+		d := stack_dep.pop()
+		if d > max_d {
+			max_d = d
+		}
+		nd := unsafe { &nodes[ni] }
+		if nd.prim_count == 0 {
+			lc := nd.left_first
+			rc := lc + 1
+			assert lc < node_cnt && rc < node_cnt
+			stack_idx << lc
+			stack_dep << d + 1
+			stack_idx << rc
+			stack_dep << d + 1
+		} else {
+			leaf_prims += nd.prim_count
+		}
+	}
+	return max_d, leaf_prims
+}
+
+fn test_verglas_pt_skewed_bvh_traversal_nearer_child_preserved() {
+	// Synthetic 129-level skewed BLAS tree: each internal level i (0..128) pairs
+	// a far leaf at t = 100 + i with a nested child leading to a near leaf at t = 1.
+	levels := u32(129)
+	node_cnt := levels * 2 + 1 // 259 nodes
+	tri_cnt := levels + 1 // 130 tris
+	mut tris := []VerglasPtTri{len: int(tri_cnt)}
+	for i := u32(0); i < levels; i++ {
+		tris[i] = make_z_tri(-(f32(100.0) + f32(i)))
+	}
+	tris[levels] = make_z_tri(-1.0)
+
+	// Case A: left child = far leaf, right child = nested near subtree
+	mut bnodes_a := []VerglasPtBvhNode{len: int(node_cnt)}
+	for i := u32(0); i < levels; i++ {
+		internal_idx := i * 2
+		far_leaf_idx := i * 2 + 1
+		z_far := -(f32(100.0) + f32(i))
+		bnodes_a[internal_idx] = VerglasPtBvhNode{
+			bmin_x:     -1.5
+			bmin_y:     -1.5
+			bmin_z:     -(f32(100.0) + f32(levels)) - 1.0
+			left_first: far_leaf_idx
+			bmax_x:     1.5
+			bmax_y:     1.5
+			bmax_z:     -0.5
+			prim_count: 0
+		}
+		bnodes_a[far_leaf_idx] = VerglasPtBvhNode{
+			bmin_x:     -1.5
+			bmin_y:     -1.5
+			bmin_z:     z_far - 0.1
+			left_first: i
+			bmax_x:     1.5
+			bmax_y:     1.5
+			bmax_z:     z_far + 0.1
+			prim_count: 1
+		}
+	}
+	bnodes_a[levels * 2] = VerglasPtBvhNode{
+		bmin_x:     -1.5
+		bmin_y:     -1.5
+		bmin_z:     -1.1
+		left_first: levels
+		bmax_x:     1.5
+		bmax_y:     1.5
+		bmax_z:     -0.9
+		prim_count: 1
+	}
+
+	mut id_m := make_trs_mat(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, false)
+	mut inst := VerglasPtInstance{}
+	assert verglas_pt_fill_instance_xform(unsafe { &id_m[0] }, -1.5, -1.5, -240.0, 1.5, 1.5, -0.5,
+		&inst) == 1
+	inst.nrm_r0[3] = verglas_pt_u32_to_f32_bits(0)
+	inst.nrm_r1[3] = verglas_pt_u32_to_f32_bits(0)
+	inst.nrm_r2[3] = verglas_pt_u32_to_f32_bits(verglas_pt_flag_cast_shadow())
+	mut tnodes := [2]VerglasPtBvhNode{}
+	mut out_insts := [2]VerglasPtInstance{}
+	tn := verglas_pt_build_tlas(&inst, 1, unsafe { &tnodes[0] }, 2, unsafe { &out_insts[0] },
+		unsafe { nil })
+	assert tn == 1
+
+	ha_old := verglas_pt_trace_tlas_cpu(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 1000.0,
+		unsafe { &tnodes[0] }, tn, unsafe { &out_insts[0] }, unsafe { &bnodes_a[0] },
+		unsafe { &tris[0] }, 0)
+	assert ha_old.hit == 1
+	assert ha_old.tri_idx == levels
+	assert near_f(ha_old.t, 1.0, 0.001)
+	assert near_f(ha_old.nz, 1.0, 0.001)
+
+	ha_ex := verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 1000.0,
+		unsafe { &tnodes[0] }, tn, unsafe { &out_insts[0] }, unsafe { &bnodes_a[0] }, node_cnt,
+		unsafe { &tris[0] }, tri_cnt, 0)
+	assert ha_ex.hit == 1
+	assert ha_ex.tri_idx == levels
+	assert near_f(ha_ex.t, 1.0, 0.001)
+	assert near_f(ha_ex.nz, 1.0, 0.001)
+
+	// Case B: mirrored order (left child = nested near subtree, right child = far leaf)
+	mut bnodes_b := []VerglasPtBvhNode{len: int(node_cnt)}
+	for i := u32(0); i < levels; i++ {
+		internal_idx := if i == 0 { u32(0) } else { (i - 1) * 2 + 1 }
+		near_child_idx := i * 2 + 1
+		far_leaf_idx := i * 2 + 2
+		z_far := -(f32(100.0) + f32(i))
+		bnodes_b[internal_idx] = VerglasPtBvhNode{
+			bmin_x:     -1.5
+			bmin_y:     -1.5
+			bmin_z:     -(f32(100.0) + f32(levels)) - 1.0
+			left_first: near_child_idx
+			bmax_x:     1.5
+			bmax_y:     1.5
+			bmax_z:     -0.5
+			prim_count: 0
+		}
+		bnodes_b[far_leaf_idx] = VerglasPtBvhNode{
+			bmin_x:     -1.5
+			bmin_y:     -1.5
+			bmin_z:     z_far - 0.1
+			left_first: i
+			bmax_x:     1.5
+			bmax_y:     1.5
+			bmax_z:     z_far + 0.1
+			prim_count: 1
+		}
+	}
+	bnodes_b[(levels - 1) * 2 + 1] = VerglasPtBvhNode{
+		bmin_x:     -1.5
+		bmin_y:     -1.5
+		bmin_z:     -1.1
+		left_first: levels
+		bmax_x:     1.5
+		bmax_y:     1.5
+		bmax_z:     -0.9
+		prim_count: 1
+	}
+
+	hb_ex := verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 1000.0,
+		unsafe { &tnodes[0] }, tn, unsafe { &out_insts[0] }, unsafe { &bnodes_b[0] }, node_cnt,
+		unsafe { &tris[0] }, tri_cnt, 0)
+	assert hb_ex.hit == 1
+	assert hb_ex.tri_idx == levels
+	assert near_f(hb_ex.t, 1.0, 0.001)
+
+	// Case C: synthetic 129-level skewed TLAS tree (verifies tstack nearer-child preservation)
+	mut single_tri := [make_z_tri(0.0)]!
+	mut single_blas := [
+		VerglasPtBvhNode{
+			bmin_x:     -1.5
+			bmin_y:     -1.5
+			bmin_z:     -0.1
+			left_first: 0
+			bmax_x:     1.5
+			bmax_y:     1.5
+			bmax_z:     0.1
+			prim_count: 1
+		},
+	]!
+	mut skew_insts := []VerglasPtInstance{len: int(tri_cnt)}
+	for i := u32(0); i < levels; i++ {
+		mut m := make_trs_mat(0.0, 0.0, -(f32(100.0) + f32(i)), 1.0, 1.0, 1.0, false)
+		assert verglas_pt_fill_instance_xform(unsafe { &m[0] }, -1.5, -1.5, -0.1, 1.5, 1.5, 0.1,
+			unsafe { &skew_insts[i] }) == 1
+	}
+	mut m_near := make_trs_mat(0.0, 0.0, -1.0, 1.0, 1.0, 1.0, false)
+	assert verglas_pt_fill_instance_xform(unsafe { &m_near[0] }, -1.5, -1.5, -0.1, 1.5, 1.5, 0.1,
+		unsafe { &skew_insts[levels] }) == 1
+
+	mut skew_tnodes := []VerglasPtBvhNode{len: int(node_cnt)}
+	for i := u32(0); i < levels; i++ {
+		internal_idx := i * 2
+		far_leaf_idx := i * 2 + 1
+		z_far := -(f32(100.0) + f32(i))
+		skew_tnodes[internal_idx] = VerglasPtBvhNode{
+			bmin_x:     -1.5
+			bmin_y:     -1.5
+			bmin_z:     -(f32(100.0) + f32(levels)) - 1.0
+			left_first: far_leaf_idx
+			bmax_x:     1.5
+			bmax_y:     1.5
+			bmax_z:     -0.5
+			prim_count: 0
+		}
+		skew_tnodes[far_leaf_idx] = VerglasPtBvhNode{
+			bmin_x:     -1.5
+			bmin_y:     -1.5
+			bmin_z:     z_far - 0.15
+			left_first: i
+			bmax_x:     1.5
+			bmax_y:     1.5
+			bmax_z:     z_far + 0.15
+			prim_count: 1
+		}
+	}
+	skew_tnodes[levels * 2] = VerglasPtBvhNode{
+		bmin_x:     -1.5
+		bmin_y:     -1.5
+		bmin_z:     -1.15
+		left_first: levels
+		bmax_x:     1.5
+		bmax_y:     1.5
+		bmax_z:     -0.85
+		prim_count: 1
+	}
+
+	ht_ex := verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 1000.0,
+		unsafe { &skew_tnodes[0] }, node_cnt, unsafe { &skew_insts[0] },
+		unsafe { &single_blas[0] }, 1, unsafe { &single_tri[0] }, 1, 0)
+	assert ht_ex.hit == 1
+	assert ht_ex.inst_idx == levels
+	assert near_f(ht_ex.t, 1.0, 0.001)
+
+	// Builder depth cap: skewed geometric BLAS stays within depth <= 126 with all tris preserved
+	n_skew_tris := u32(140)
+	mut sv := []f32{len: int(n_skew_tris * 9)}
+	mut si := []u32{len: int(n_skew_tris * 3)}
+	mut x_pos := f64(1.0)
+	for i := u32(0); i < n_skew_tris; i++ {
+		fx := f32(x_pos)
+		w := f32(x_pos * 0.001)
+		base := int(i * 9)
+		sv[base + 0] = fx
+		sv[base + 1] = -0.5
+		sv[base + 2] = -5.0
+		sv[base + 3] = fx + w
+		sv[base + 4] = -0.5
+		sv[base + 5] = -5.0
+		sv[base + 6] = fx
+		sv[base + 7] = 0.5
+		sv[base + 8] = -5.0
+		si[i * 3 + 0] = i * 3 + 0
+		si[i * 3 + 1] = i * 3 + 1
+		si[i * 3 + 2] = i * 3 + 2
+		x_pos *= 1.2
+	}
+	mut s_nodes := []VerglasPtBvhNode{len: int(n_skew_tris * 2)}
+	mut s_tris := []VerglasPtTri{len: int(n_skew_tris)}
+	mut sc_prims := []VerglasPtPrimInfo{len: int(n_skew_tris)}
+	mut sc_tris := []VerglasPtTri{len: int(n_skew_tris)}
+	mut s_built := u32(0)
+	s_nc := verglas_pt_build_blas(unsafe { &u8(&sv[0]) }, n_skew_tris * 3, 12,
+		unsafe { &si[0] }, n_skew_tris * 3, unsafe { &s_nodes[0] }, n_skew_tris * 2,
+		unsafe { &s_tris[0] }, n_skew_tris, &s_built, unsafe { &sc_prims[0] },
+		unsafe { &sc_tris[0] })
+	assert s_nc > 0 && s_built == n_skew_tris
+	max_d, leaf_prims := measure_bvh_stats(unsafe { &s_nodes[0] }, s_nc)
+	assert max_d > 0 && max_d <= 126
+	assert leaf_prims == s_built
+}
+
+fn test_verglas_pt_trace_tlas_cpu_ex_bounds_and_culling() {
+	// Single CCW triangle at z = -2 facing +z
+	mut tris := [make_z_tri(-2.0)]!
+	mut bnodes := [
+		VerglasPtBvhNode{
+			bmin_x:     -1.5
+			bmin_y:     -1.5
+			bmin_z:     -2.1
+			left_first: 0
+			bmax_x:     1.5
+			bmax_y:     1.5
+			bmax_z:     -1.9
+			prim_count: 1
+		},
+	]!
+	mut id_m := make_trs_mat(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, false)
+	mut inst := VerglasPtInstance{}
+	assert verglas_pt_fill_instance_xform(unsafe { &id_m[0] }, -1.5, -1.5, -2.1, 1.5, 1.5, -1.9,
+		&inst) == 1
+	inst.nrm_r0[3] = verglas_pt_u32_to_f32_bits(0)
+	inst.nrm_r1[3] = verglas_pt_u32_to_f32_bits(0)
+	inst.nrm_r2[3] = verglas_pt_u32_to_f32_bits(verglas_pt_flag_cast_shadow())
+
+	mut tnodes := [
+		VerglasPtBvhNode{
+			bmin_x:     -1.5
+			bmin_y:     -1.5
+			bmin_z:     -2.1
+			left_first: 0
+			bmax_x:     1.5
+			bmax_y:     1.5
+			bmax_z:     -1.9
+			prim_count: 1
+		},
+	]!
+
+	// Single-sided: front ray hits, back ray is culled
+	hf_ss := verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0,
+		unsafe { &tnodes[0] }, 1, &inst, unsafe { &bnodes[0] }, 1, unsafe { &tris[0] }, 1, 0)
+	assert hf_ss.hit == 1
+	assert near_f(hf_ss.t, 2.0, 0.001)
+	assert near_f(hf_ss.nz, 1.0, 0.001)
+
+	hb_ss := verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, -4.0, 0.0, 0.0, 1.0, 0.001, 100.0,
+		unsafe { &tnodes[0] }, 1, &inst, unsafe { &bnodes[0] }, 1, unsafe { &tris[0] }, 1, 0)
+	assert hb_ss.hit == 0
+
+	hb_ss_any := verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, -4.0, 0.0, 0.0, 1.0, 0.001, 100.0,
+		unsafe { &tnodes[0] }, 1, &inst, unsafe { &bnodes[0] }, 1, unsafe { &tris[0] }, 1, 1)
+	assert hb_ss_any.hit == 0
+
+	// Double-sided: front ray hits with +z normal, back ray hits with flipped -z normal
+	inst.nrm_r2[3] = verglas_pt_u32_to_f32_bits(verglas_pt_flag_double_sided() | verglas_pt_flag_cast_shadow())
+	hf_ds := verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0,
+		unsafe { &tnodes[0] }, 1, &inst, unsafe { &bnodes[0] }, 1, unsafe { &tris[0] }, 1, 0)
+	assert hf_ds.hit == 1
+	assert near_f(hf_ds.t, 2.0, 0.001)
+	assert near_f(hf_ds.nz, 1.0, 0.001)
+
+	hb_ds := verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, -4.0, 0.0, 0.0, 1.0, 0.001, 100.0,
+		unsafe { &tnodes[0] }, 1, &inst, unsafe { &bnodes[0] }, 1, unsafe { &tris[0] }, 1, 0)
+	assert hb_ds.hit == 1
+	assert near_f(hb_ds.t, 2.0, 0.001)
+	assert near_f(hb_ds.nx, 0.0, 0.001)
+	assert near_f(hb_ds.ny, 0.0, 0.001)
+	assert near_f(hb_ds.nz, -1.0, 0.001)
+
+	hb_ds_any := verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, -4.0, 0.0, 0.0, 1.0, 0.001, 100.0,
+		unsafe { &tnodes[0] }, 1, &inst, unsafe { &bnodes[0] }, 1, unsafe { &tris[0] }, 1, 1)
+	assert hb_ds_any.hit == 1
+	assert near_f(hb_ds_any.nz, -1.0, 0.001)
+
+	// Zero counts fail closed
+	assert verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0,
+		unsafe { &tnodes[0] }, 1, &inst, unsafe { &bnodes[0] }, 0, unsafe { &tris[0] }, 1, 0).hit == 0
+	assert verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0,
+		unsafe { &tnodes[0] }, 1, &inst, unsafe { &bnodes[0] }, 1, unsafe { &tris[0] }, 0, 0).hit == 0
+
+	// OOB broot fails closed
+	inst.nrm_r0[3] = verglas_pt_u32_to_f32_bits(1)
+	assert verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0,
+		unsafe { &tnodes[0] }, 1, &inst, unsafe { &bnodes[0] }, 1, unsafe { &tris[0] }, 1, 0).hit == 0
+	inst.nrm_r0[3] = verglas_pt_u32_to_f32_bits(u32(0xffffffff))
+	assert verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0,
+		unsafe { &tnodes[0] }, 1, &inst, unsafe { &bnodes[0] }, 1, unsafe { &tris[0] }, 1, 0).hit == 0
+	inst.nrm_r0[3] = verglas_pt_u32_to_f32_bits(0)
+
+	// OOB lc and OOB rc (including rc = blas_node_cnt and u32 wraparound) fail closed
+	mut bad_internal := [
+		VerglasPtBvhNode{
+			bmin_x:     -1.5
+			bmin_y:     -1.5
+			bmin_z:     -2.1
+			left_first: 2 // lc=2 >= 2 (OOB)
+			bmax_x:     1.5
+			bmax_y:     1.5
+			bmax_z:     -1.9
+			prim_count: 0
+		},
+		bnodes[0],
+	]!
+	assert verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0,
+		unsafe { &tnodes[0] }, 1, &inst, unsafe { &bad_internal[0] }, 2, unsafe { &tris[0] }, 1,
+		0).hit == 0
+
+	// lc=1 (in-bounds), rc=2 (OOB for blas_node_cnt=2) -> fails closed
+	bad_internal[0].left_first = 1
+	assert verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0,
+		unsafe { &tnodes[0] }, 1, &inst, unsafe { &bad_internal[0] }, 2, unsafe { &tris[0] }, 1,
+		0).hit == 0
+
+	// u32 wraparound: broot=1, left_first=0xffffffff -> lc wraps to 0 in u32 but is OOB in u64
+	mut wrap_nodes := [
+		bnodes[0],
+		VerglasPtBvhNode{
+			bmin_x:     -1.5
+			bmin_y:     -1.5
+			bmin_z:     -2.1
+			left_first: u32(0xffffffff)
+			bmax_x:     1.5
+			bmax_y:     1.5
+			bmax_z:     -1.9
+			prim_count: 0
+		},
+	]!
+	inst.nrm_r0[3] = verglas_pt_u32_to_f32_bits(1)
+	assert verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0,
+		unsafe { &tnodes[0] }, 1, &inst, unsafe { &wrap_nodes[0] }, 2, unsafe { &tris[0] }, 1, 0).hit == 0
+	inst.nrm_r0[3] = verglas_pt_u32_to_f32_bits(0)
+
+	// OOB tri_id (direct OOB, u32 wraparound, and partially OOB prim_count)
+	mut oob_tri_node := [bnodes[0]]!
+	oob_tri_node[0].left_first = 1
+	assert verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0,
+		unsafe { &tnodes[0] }, 1, &inst, unsafe { &oob_tri_node[0] }, 1, unsafe { &tris[0] }, 1,
+		0).hit == 0
+
+	oob_tri_node[0].left_first = 1
+	inst.nrm_r1[3] = verglas_pt_u32_to_f32_bits(u32(0xffffffff)) // 0xffffffff + 1 wraps to 0 in u32
+	assert verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0,
+		unsafe { &tnodes[0] }, 1, &inst, unsafe { &oob_tri_node[0] }, 1, unsafe { &tris[0] }, 1,
+		0).hit == 0
+	inst.nrm_r1[3] = verglas_pt_u32_to_f32_bits(0)
+
+	// Partially OOB leaf: tri 0 is valid, remaining 99 are OOB -> hits tri 0 safely
+	oob_tri_node[0].left_first = 0
+	oob_tri_node[0].prim_count = 100
+	h_partial := verglas_pt_trace_tlas_cpu_ex(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0,
+		unsafe { &tnodes[0] }, 1, &inst, unsafe { &oob_tri_node[0] }, 1, unsafe { &tris[0] }, 1, 0)
+	assert h_partial.hit == 1 && h_partial.tri_idx == 0 && near_f(h_partial.t, 2.0, 0.001)
+}
+
+fn test_verglas_pt_unaligned_vertex_strides_and_scratch() {
+	quad_coords := [
+		[f32(-1.0), -1.0, 0.0]!,
+		[f32(1.0), -1.0, 0.0]!,
+		[f32(1.0), 1.0, 0.0]!,
+		[f32(-1.0), 1.0, 0.0]!,
+	]!
+	mut quad_i := [u32(0), 1, 2, 0, 2, 3]!
+
+	// Test non-4-byte-aligned strides (13 and 14) and unaligned base pointer offsets (+1, +2)
+	strides := [uint(13), uint(14), uint(12), uint(12)]!
+	base_offsets := [0, 0, 1, 2]!
+	for case_i := 0; case_i < 4; case_i++ {
+		stride := int(strides[case_i])
+		base_off := base_offsets[case_i]
+		mut raw_buf := []u8{len: base_off + 4 * stride + 4, init: u8(0xa5)}
+		for vi := 0; vi < 4; vi++ {
+			off := base_off + vi * stride
+			write_f32_le_bytes(mut raw_buf, off + 0, quad_coords[vi][0])
+			write_f32_le_bytes(mut raw_buf, off + 4, quad_coords[vi][1])
+			write_f32_le_bytes(mut raw_buf, off + 8, quad_coords[vi][2])
+		}
+		mut bnodes := [8]VerglasPtBvhNode{}
+		mut btris := [4]VerglasPtTri{}
+		mut built := u32(0)
+		bn := verglas_pt_build_blas(unsafe { &raw_buf[base_off] }, 4, strides[case_i],
+			unsafe { &quad_i[0] }, 6, unsafe { &bnodes[0] }, 8, unsafe { &btris[0] }, 4, &built,
+			unsafe { nil }, unsafe { nil })
+		assert bn >= 1 && built == 2
+
+		mut m := make_trs_mat(0.0, 0.0, -3.0, 1.0, 1.0, 1.0, false)
+		mut inst := VerglasPtInstance{}
+		assert verglas_pt_fill_instance_xform(unsafe { &m[0] }, -1.0, -1.0, -0.05, 1.0, 1.0, 0.05,
+			&inst) == 1
+		mut tnodes := [4]VerglasPtBvhNode{}
+		mut out_insts := [2]VerglasPtInstance{}
+		tn := verglas_pt_build_tlas(&inst, 1, unsafe { &tnodes[0] }, 4, unsafe { &out_insts[0] },
+			unsafe { nil })
+		assert tn == 1
+
+		h := verglas_pt_trace_tlas_cpu_ex(0.25, 0.25, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0,
+			unsafe { &tnodes[0] }, tn, unsafe { &out_insts[0] }, unsafe { &bnodes[0] }, bn,
+			unsafe { &btris[0] }, built, 0)
+		assert h.hit == 1
+		assert near_f(h.t, 3.0, 0.001)
+		assert near_f(h.nz, 1.0, 0.001)
+	}
+
+	// Verify all scratch pointer combinations in verglas_pt_build_blas and caller-scratch > 256 TLAS
+	mut v := [f32(-1.0), -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0]!
+	mut idx := [u32(0), 1, 2]!
+	mut bn_buf := [8]VerglasPtBvhNode{}
+	mut bt_buf := [4]VerglasPtTri{}
+	mut sp_buf := [4]VerglasPtPrimInfo{}
+	mut st_buf := [4]VerglasPtTri{}
+	mut cnt := u32(0)
+
+	assert verglas_pt_build_blas(unsafe { &u8(&v[0]) }, 3, 12, unsafe { &idx[0] }, 3,
+		unsafe { &bn_buf[0] }, 8, unsafe { &bt_buf[0] }, 4, &cnt, unsafe { &sp_buf[0] },
+		unsafe { nil }) == 1 && cnt == 1
+	assert verglas_pt_build_blas(unsafe { &u8(&v[0]) }, 3, 12, unsafe { &idx[0] }, 3,
+		unsafe { &bn_buf[0] }, 8, unsafe { &bt_buf[0] }, 4, &cnt, unsafe { nil },
+		unsafe { &st_buf[0] }) == 1 && cnt == 1
+	assert verglas_pt_build_blas(unsafe { &u8(&v[0]) }, 3, 12, unsafe { &idx[0] }, 3,
+		unsafe { &bn_buf[0] }, 8, unsafe { &bt_buf[0] }, 4, &cnt, unsafe { &sp_buf[0] },
+		unsafe { &st_buf[0] }) == 1 && cnt == 1
+
+	// Partial nil scratch must still reject > 256 tris
+	mut idx257 := []u32{len: 257 * 3}
+	for k := 0; k < 257; k++ {
+		idx257[k * 3 + 0] = 0
+		idx257[k * 3 + 1] = 1
+		idx257[k * 3 + 2] = 2
+	}
+	mut bn512 := []VerglasPtBvhNode{len: 514}
+	mut bt257 := []VerglasPtTri{len: 257}
+	mut sp257 := []VerglasPtPrimInfo{len: 257}
+	mut st257 := []VerglasPtTri{len: 257}
+	assert verglas_pt_build_blas(unsafe { &u8(&v[0]) }, 3, 12, unsafe { &idx257[0] }, 257 * 3,
+		unsafe { &bn512[0] }, 514, unsafe { &bt257[0] }, 257, &cnt, unsafe { &sp257[0] },
+		unsafe { nil }) == 0
+	assert verglas_pt_build_blas(unsafe { &u8(&v[0]) }, 3, 12, unsafe { &idx257[0] }, 257 * 3,
+		unsafe { &bn512[0] }, 514, unsafe { &bt257[0] }, 257, &cnt, unsafe { nil },
+		unsafe { &st257[0] }) == 0
+	assert verglas_pt_build_blas(unsafe { &u8(&v[0]) }, 3, 12, unsafe { &idx257[0] }, 257 * 3,
+		unsafe { &bn512[0] }, 514, unsafe { &bt257[0] }, 257, &cnt, unsafe { &sp257[0] },
+		unsafe { &st257[0] }) >= 1 && cnt == 257
+
+	// Caller-provided scratch TLAS with 300 instances (> 256)
+	mut in300 := []VerglasPtInstance{len: 300}
+	mut out300 := []VerglasPtInstance{len: 300}
+	mut tn600 := []VerglasPtBvhNode{len: 600}
+	mut sp300 := []VerglasPtPrimInfo{len: 300}
+	for k := u32(0); k < 300; k++ {
+		mut mk := make_trs_mat(f32(k) * 3.0, 0.0, -5.0, 1.0, 1.0, 1.0, false)
+		assert verglas_pt_fill_instance_xform(unsafe { &mk[0] }, -1.0, -1.0, -0.1, 1.0, 1.0, 0.1,
+			unsafe { &in300[k] }) == 1
+		in300[k].aabb_min_id[3] = verglas_pt_u32_to_f32_bits(k)
+	}
+	tn300 := verglas_pt_build_tlas(unsafe { &in300[0] }, 300, unsafe { &tn600[0] }, 600,
+		unsafe { &out300[0] }, unsafe { &sp300[0] })
+	assert tn300 >= 150
+	h300 := verglas_pt_trace_tlas_cpu_ex(f32(299) * 3.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0,
+		unsafe { &tn600[0] }, tn300, unsafe { &out300[0] }, unsafe { &bn_buf[0] }, 1,
+		unsafe { &bt_buf[0] }, 1, 0)
+	assert h300.hit == 1
+	assert near_f(h300.t, 5.0, 0.001)
+	assert verglas_pt_f32_to_u32_bits(out300[h300.inst_idx].aabb_min_id[3]) == 299
+}

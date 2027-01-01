@@ -1,0 +1,77 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 buntatoes
+ *
+ * Linker version script for libverglas.so.
+ * Exports only the public C99 ABI declared in include/verglas.h and hides all
+ * internal V module/runtime symbols (verglas_pt__*, verglas_denoise__*,
+ * _verglas_*_vcleanup*, _verglas_*_vinit_caller).
+ */
+
+{
+  global:
+    /* Core temporal upscaling, sharpening, reprojection & framegen (verglas_core.o) */
+    verglas_abi_version;
+    verglas_apply_jitter_mat4;
+    verglas_apply_jitter_mat4_ndc;
+    verglas_build_push_constants;
+    verglas_build_temporal_push_ex;
+    verglas_depth_delta_confidence;
+    verglas_detect_scene_cut;
+    verglas_disocclusion_accum;
+    verglas_fg_force_reset;
+    verglas_fg_init;
+    verglas_fg_set_enabled;
+    verglas_fg_step;
+    verglas_halton;
+    verglas_jitter_ndc;
+    verglas_jitter_offset;
+    verglas_jitter_offset_scaled;
+    verglas_jitter_phase_count;
+    verglas_karis_weight;
+    verglas_linearize_depth;
+    verglas_pre_exposure_ratio;
+    verglas_quality_scale_factor;
+    verglas_reproject_uv;
+    verglas_rgb_to_ycocg;
+    verglas_scaled_extent;
+    verglas_sharpen_gain;
+    verglas_sharpen_gain_from_percent;
+    verglas_sharpen_peak_limit;
+    verglas_temporal_clamp_ycocg;
+    verglas_unproject_reproject;
+    verglas_velocity_factor_weight;
+    verglas_ycocg_to_rgb;
+
+    /* Fast-RT BVH, CPU tracer, L1 SH probes & presets (verglas_pt.o) */
+    verglas_pt_build_blas;
+    verglas_pt_build_tlas;
+    verglas_pt_decode_render_settings;
+    verglas_pt_drs_target_fps_for_code;
+    verglas_pt_f32_to_u32_bits;
+    verglas_pt_fill_instance_xform;
+    verglas_pt_flag_cast_shadow;
+    verglas_pt_flag_double_sided;
+    verglas_pt_flag_emissive;
+    verglas_pt_pack_render_settings;
+    verglas_pt_probe_c0_spacing;
+    verglas_pt_probe_c1_spacing;
+    verglas_pt_probe_count;
+    verglas_pt_probe_snap_origin;
+    verglas_pt_probe_toroidal_idx;
+    verglas_pt_quality_params;
+    verglas_pt_r2_sample;
+    verglas_pt_rt_all;
+    verglas_pt_rt_gi;
+    verglas_pt_rt_reflections;
+    verglas_pt_rt_shadows;
+    verglas_pt_sh_accum_dir;
+    verglas_pt_sh_eval_irradiance;
+    verglas_pt_trace_tlas_cpu*;
+    verglas_pt_u32_to_f32_bits;
+    verglas_pt_update_probe_cascades;
+
+    /* Half-res temporal specular/SSR & volumetric denoiser (verglas_denoise.o) */
+    vdn_*;
+  local:
+    *;
+};

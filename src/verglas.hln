@@ -476,6 +476,9 @@ def verglas_jitter_phase_count(render_w: U32, out_w: U32) -> U32
     ratio = 1.0
   end
   raw: F64 = vg_base_jitter_phases.to_f64 * ratio * ratio
+  if raw >= vg_max_jitter_phases.to_f64
+    return vg_max_jitter_phases
+  end
   phases: I64 = (raw + 0.5).to_i64
   if phases < vg_base_jitter_phases.to_i64
     return vg_base_jitter_phases

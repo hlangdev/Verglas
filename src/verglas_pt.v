@@ -340,6 +340,40 @@ mut:
 	node_idx u32
 	first    u32
 	count    u32
+	depth    u8
+}
+
+struct VptSahBins8 {
+mut:
+	d [8]VptSahBin
+}
+
+struct VptF32x7 {
+mut:
+	d [7]f32
+}
+
+struct VptU32x7 {
+mut:
+	d [7]u32
+}
+
+struct VptI32x4 {
+mut:
+	d [4]i32
+}
+
+fn C.__builtin_alloca(n uint) voidptr
+
+@[inline]
+fn vpt_read_f32_le(p &u8) f32 {
+	unsafe {
+		b0 := u32(p[0])
+		b1 := u32(p[1])
+		b2 := u32(p[2])
+		b3 := u32(p[3])
+		return bits_to_f32(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+	}
 }
 
 // ── Constant Getters & Preset Helpers ────────────────────────────────────────
@@ -645,28 +679,33 @@ fn vpt_build_bvh_core(prims &VerglasPtPrimInfo, prim_count u32, leaf_max u32, ou
 	}
 	mut node_count := u32(1)
 
-	mut stack := [128]VptBuildJob{}
+	stack := unsafe { &VptBuildJob(C.__builtin_alloca(sizeof(VptBuildJob) * 128)) }
 	mut sp := u32(1)
-	stack[0] = VptBuildJob{
-		node_idx: 0
-		first:    0
-		count:    prim_count
+	unsafe {
+		stack[0] = VptBuildJob{
+			node_idx: 0
+			first:    0
+			count:    prim_count
+			depth:    0
+		}
 	}
 
-	mut bins := [8]VptSahBin{}
-	mut left_area := [7]f32{}
-	mut left_cnt := [7]u32{}
-	mut right_area := [7]f32{}
-	mut right_cnt := [7]u32{}
+	mut bins_buf := VptSahBins8{}
+	mut left_area_buf := VptF32x7{}
+	mut left_cnt_buf := VptU32x7{}
+	mut right_area_buf := VptF32x7{}
+	mut right_cnt_buf := VptU32x7{}
 
 	for sp > 0 {
 		sp--
-		job := stack[sp]
+		job := unsafe { stack[sp] }
 		n_idx := job.node_idx
 		first := job.first
 		cnt := job.count
+		depth := job.depth
 
-		if cnt > leaf_max && max_nodes >= 2 && node_count <= max_nodes - 2 && sp + 2 < 128 {
+		if cnt > leaf_max && depth < 126 && max_nodes >= 2 && node_count <= max_nodes - 2
+			&& sp + 2 <= 128 {
 			mut cmin_x := vpt_big_f32
 			mut cmin_y := vpt_big_f32
 			mut cmin_z := vpt_big_f32
@@ -705,7 +744,7 @@ fn vpt_build_bvh_core(prims &VerglasPtPrimInfo, prim_count u32, leaf_max u32, ou
 				extent := amax - amin
 				if extent > 0.00001 && vpt_isfinite_f32(extent) {
 					for b := u32(0); b < vpt_sah_bins; b++ {
-						bins[b] = VptSahBin{
+						bins_buf.d[b] = VptSahBin{
 							bmin_x: vpt_big_f32
 							bmin_y: vpt_big_f32
 							bmin_z: vpt_big_f32
@@ -732,13 +771,13 @@ fn vpt_build_bvh_core(prims &VerglasPtPrimInfo, prim_count u32, leaf_max u32, ou
 						} else if bi_f > 0.0 {
 							bi = u32(bi_f)
 						}
-						bins[bi].count++
-						bins[bi].bmin_x = vpt_min_f32(bins[bi].bmin_x, p.bmin_x)
-						bins[bi].bmin_y = vpt_min_f32(bins[bi].bmin_y, p.bmin_y)
-						bins[bi].bmin_z = vpt_min_f32(bins[bi].bmin_z, p.bmin_z)
-						bins[bi].bmax_x = vpt_max_f32(bins[bi].bmax_x, p.bmax_x)
-						bins[bi].bmax_y = vpt_max_f32(bins[bi].bmax_y, p.bmax_y)
-						bins[bi].bmax_z = vpt_max_f32(bins[bi].bmax_z, p.bmax_z)
+						bins_buf.d[bi].count++
+						bins_buf.d[bi].bmin_x = vpt_min_f32(bins_buf.d[bi].bmin_x, p.bmin_x)
+						bins_buf.d[bi].bmin_y = vpt_min_f32(bins_buf.d[bi].bmin_y, p.bmin_y)
+						bins_buf.d[bi].bmin_z = vpt_min_f32(bins_buf.d[bi].bmin_z, p.bmin_z)
+						bins_buf.d[bi].bmax_x = vpt_max_f32(bins_buf.d[bi].bmax_x, p.bmax_x)
+						bins_buf.d[bi].bmax_y = vpt_max_f32(bins_buf.d[bi].bmax_y, p.bmax_y)
+						bins_buf.d[bi].bmax_z = vpt_max_f32(bins_buf.d[bi].bmax_z, p.bmax_z)
 					}
 
 					mut lmx := vpt_big_f32
@@ -757,7 +796,7 @@ fn vpt_build_bvh_core(prims &VerglasPtPrimInfo, prim_count u32, leaf_max u32, ou
 					mut rsum := u32(0)
 
 					for s := u32(0); s < 7; s++ {
-						lb := bins[s]
+						lb := bins_buf.d[s]
 						lsum += lb.count
 						if lb.count > 0 {
 							lmx = vpt_min_f32(lmx, lb.bmin_x)
@@ -767,10 +806,10 @@ fn vpt_build_bvh_core(prims &VerglasPtPrimInfo, prim_count u32, leaf_max u32, ou
 							lxy = vpt_max_f32(lxy, lb.bmax_y)
 							lxz = vpt_max_f32(lxz, lb.bmax_z)
 						}
-						left_cnt[s] = lsum
-						left_area[s] = vpt_aabb_area(lmx, lmy, lmz, lxx, lxy, lxz)
+						left_cnt_buf.d[s] = lsum
+						left_area_buf.d[s] = vpt_aabb_area(lmx, lmy, lmz, lxx, lxy, lxz)
 
-						rb := bins[7 - s]
+						rb := bins_buf.d[7 - s]
 						rsum += rb.count
 						if rb.count > 0 {
 							rmx = vpt_min_f32(rmx, rb.bmin_x)
@@ -780,16 +819,16 @@ fn vpt_build_bvh_core(prims &VerglasPtPrimInfo, prim_count u32, leaf_max u32, ou
 							rxy = vpt_max_f32(rxy, rb.bmax_y)
 							rxz = vpt_max_f32(rxz, rb.bmax_z)
 						}
-						right_cnt[6 - s] = rsum
-						right_area[6 - s] = vpt_aabb_area(rmx, rmy, rmz, rxx, rxy, rxz)
+						right_cnt_buf.d[6 - s] = rsum
+						right_area_buf.d[6 - s] = vpt_aabb_area(rmx, rmy, rmz, rxx, rxy, rxz)
 					}
 
 					bin_w := extent / f32(vpt_sah_bins)
 					for s := u32(0); s < 7; s++ {
-						lc := left_cnt[s]
-						rc := right_cnt[s]
+						lc := left_cnt_buf.d[s]
+						rc := right_cnt_buf.d[s]
 						if lc > 0 && rc > 0 {
-							cost := f32(lc) * left_area[s] + f32(rc) * right_area[s]
+							cost := f32(lc) * left_area_buf.d[s] + f32(rc) * right_area_buf.d[s]
 							if cost < best_cost {
 								best_cost = cost
 								best_axis = i32(axis)
@@ -901,27 +940,36 @@ fn vpt_build_bvh_core(prims &VerglasPtPrimInfo, prim_count u32, leaf_max u32, ou
 					}
 				}
 
+				next_depth := depth + 1
 				if left_cnt_f >= right_cnt_f {
-					stack[sp] = VptBuildJob{
-						node_idx: left_idx
-						first:    first
-						count:    left_cnt_f
-					}
-					stack[sp + 1] = VptBuildJob{
-						node_idx: right_idx
-						first:    mid
-						count:    right_cnt_f
+					unsafe {
+						stack[sp] = VptBuildJob{
+							node_idx: left_idx
+							first:    first
+							count:    left_cnt_f
+							depth:    next_depth
+						}
+						stack[sp + 1] = VptBuildJob{
+							node_idx: right_idx
+							first:    mid
+							count:    right_cnt_f
+							depth:    next_depth
+						}
 					}
 				} else {
-					stack[sp] = VptBuildJob{
-						node_idx: right_idx
-						first:    mid
-						count:    right_cnt_f
-					}
-					stack[sp + 1] = VptBuildJob{
-						node_idx: left_idx
-						first:    first
-						count:    left_cnt_f
+					unsafe {
+						stack[sp] = VptBuildJob{
+							node_idx: right_idx
+							first:    mid
+							count:    right_cnt_f
+							depth:    next_depth
+						}
+						stack[sp + 1] = VptBuildJob{
+							node_idx: left_idx
+							first:    first
+							count:    left_cnt_f
+							depth:    next_depth
+						}
 					}
 				}
 				sp += 2
@@ -932,65 +980,51 @@ fn vpt_build_bvh_core(prims &VerglasPtPrimInfo, prim_count u32, leaf_max u32, ou
 	return node_count
 }
 
-// Freestanding BLAS builder: caller supplies scratch_prims & scratch_tris (or nil for <= 256 tris).
 @[direct_array_access]
-@[export: 'verglas_pt_build_blas']
-pub fn verglas_pt_build_blas(verts_bytes &u8, vert_count u32, vert_stride uint, indices &u32, index_count u32, out_nodes &VerglasPtBvhNode, max_nodes u32, out_tris &VerglasPtTri, max_tris u32, out_tri_count &u32, scratch_prims &VerglasPtPrimInfo, scratch_tris &VerglasPtTri) u32 {
-	unsafe {
-		if out_tri_count != nil {
-			*out_tri_count = 0
-		}
-		if verts_bytes == nil || indices == nil || out_nodes == nil || out_tris == nil {
-			return 0
-		}
-	}
-	if vert_count < 3 || index_count < 3 || vert_stride < 12 || max_nodes == 0 || max_tris == 0 {
-		return 0
-	}
-
-	mut raw_tri_cnt := index_count / 3
-	if raw_tri_cnt > max_tris {
-		raw_tri_cnt = max_tris
-	}
-	if raw_tri_cnt == 0 {
-		return 0
-	}
-
-	mut stack_prims := [256]VerglasPtPrimInfo{}
-	mut stack_tris := [256]VerglasPtTri{}
-
-	mut prims := unsafe { &stack_prims[0] }
-	if unsafe { scratch_prims != nil } {
-		prims = scratch_prims
-	} else if raw_tri_cnt > 256 {
-		return 0
-	}
-
-	mut raw_tris := unsafe { &stack_tris[0] }
-	if unsafe { scratch_tris != nil } {
-		raw_tris = scratch_tris
-	} else if raw_tri_cnt > 256 {
-		return 0
-	}
-
+fn vpt_build_blas_impl(verts_bytes &u8, vert_count u32, vert_stride uint, indices &u32, raw_tri_cnt u32, out_nodes &VerglasPtBvhNode, max_nodes u32, out_tris &VerglasPtTri, out_tri_count &u32, prims &VerglasPtPrimInfo, raw_tris &VerglasPtTri) u32 {
+	aligned_verts := (vert_stride & uint(3)) == 0 && (uint(verts_bytes) & uint(3)) == 0
 	mut valid_cnt := u32(0)
 	for t := u32(0); t < raw_tri_cnt; t++ {
 		i0 := unsafe { indices[t * 3] }
 		i1 := unsafe { indices[t * 3 + 1] }
 		i2 := unsafe { indices[t * 3 + 2] }
 		if i0 < vert_count && i1 < vert_count && i2 < vert_count {
-			p0 := unsafe { &f32(&verts_bytes[uint(i0) * vert_stride]) }
-			p1 := unsafe { &f32(&verts_bytes[uint(i1) * vert_stride]) }
-			p2 := unsafe { &f32(&verts_bytes[uint(i2) * vert_stride]) }
-			x0 := unsafe { p0[0] }
-			y0 := unsafe { p0[1] }
-			z0 := unsafe { p0[2] }
-			x1 := unsafe { p1[0] }
-			y1 := unsafe { p1[1] }
-			z1 := unsafe { p1[2] }
-			x2 := unsafe { p2[0] }
-			y2 := unsafe { p2[1] }
-			z2 := unsafe { p2[2] }
+			mut x0 := f32(0.0)
+			mut y0 := f32(0.0)
+			mut z0 := f32(0.0)
+			mut x1 := f32(0.0)
+			mut y1 := f32(0.0)
+			mut z1 := f32(0.0)
+			mut x2 := f32(0.0)
+			mut y2 := f32(0.0)
+			mut z2 := f32(0.0)
+			if aligned_verts {
+				p0 := unsafe { &f32(&verts_bytes[uint(i0) * vert_stride]) }
+				p1 := unsafe { &f32(&verts_bytes[uint(i1) * vert_stride]) }
+				p2 := unsafe { &f32(&verts_bytes[uint(i2) * vert_stride]) }
+				x0 = unsafe { p0[0] }
+				y0 = unsafe { p0[1] }
+				z0 = unsafe { p0[2] }
+				x1 = unsafe { p1[0] }
+				y1 = unsafe { p1[1] }
+				z1 = unsafe { p1[2] }
+				x2 = unsafe { p2[0] }
+				y2 = unsafe { p2[1] }
+				z2 = unsafe { p2[2] }
+			} else {
+				b0 := unsafe { &verts_bytes[uint(i0) * vert_stride] }
+				b1 := unsafe { &verts_bytes[uint(i1) * vert_stride] }
+				b2 := unsafe { &verts_bytes[uint(i2) * vert_stride] }
+				x0 = vpt_read_f32_le(b0)
+				y0 = vpt_read_f32_le(unsafe { b0 + 4 })
+				z0 = vpt_read_f32_le(unsafe { b0 + 8 })
+				x1 = vpt_read_f32_le(b1)
+				y1 = vpt_read_f32_le(unsafe { b1 + 4 })
+				z1 = vpt_read_f32_le(unsafe { b1 + 8 })
+				x2 = vpt_read_f32_le(b2)
+				y2 = vpt_read_f32_le(unsafe { b2 + 4 })
+				z2 = vpt_read_f32_le(unsafe { b2 + 8 })
+			}
 			if !vpt_isfinite_f32(x0) || !vpt_isfinite_f32(y0) || !vpt_isfinite_f32(z0)
 				|| !vpt_isfinite_f32(x1) || !vpt_isfinite_f32(y1) || !vpt_isfinite_f32(z1)
 				|| !vpt_isfinite_f32(x2) || !vpt_isfinite_f32(y2) || !vpt_isfinite_f32(z2) {
@@ -1018,12 +1052,22 @@ pub fn verglas_pt_build_blas(verts_bytes &u8, vert_count u32, vert_stride uint, 
 				&& vpt_isfinite_f32(cy) && vpt_isfinite_f32(cz) {
 				inv_l := f32(1.0) / nlen
 				unsafe {
-					raw_tris[valid_cnt] = VerglasPtTri{
-						v0:       [x0, y0, z0, f32(0.0)]!
-						e1:       [e1x, e1y, e1z, f32(0.0)]!
-						e2:       [e2x, e2y, e2z, f32(0.0)]!
-						nrm_area: [nx * inv_l, ny * inv_l, nz * inv_l, f32(0.5) * nlen]!
-					}
+					raw_tris[valid_cnt].v0[0] = x0
+					raw_tris[valid_cnt].v0[1] = y0
+					raw_tris[valid_cnt].v0[2] = z0
+					raw_tris[valid_cnt].v0[3] = 0.0
+					raw_tris[valid_cnt].e1[0] = e1x
+					raw_tris[valid_cnt].e1[1] = e1y
+					raw_tris[valid_cnt].e1[2] = e1z
+					raw_tris[valid_cnt].e1[3] = 0.0
+					raw_tris[valid_cnt].e2[0] = e2x
+					raw_tris[valid_cnt].e2[1] = e2y
+					raw_tris[valid_cnt].e2[2] = e2z
+					raw_tris[valid_cnt].e2[3] = 0.0
+					raw_tris[valid_cnt].nrm_area[0] = nx * inv_l
+					raw_tris[valid_cnt].nrm_area[1] = ny * inv_l
+					raw_tris[valid_cnt].nrm_area[2] = nz * inv_l
+					raw_tris[valid_cnt].nrm_area[3] = f32(0.5) * nlen
 					prims[valid_cnt] = VerglasPtPrimInfo{
 						bmin_x:   vpt_min_f32(x0, vpt_min_f32(x1, x2))
 						bmin_y:   vpt_min_f32(y0, vpt_min_f32(y1, y2))
@@ -1066,27 +1110,94 @@ pub fn verglas_pt_build_blas(verts_bytes &u8, vert_count u32, vert_stride uint, 
 	return nc
 }
 
-// Freestanding TLAS builder: caller supplies scratch_prims (or nil for <= 256 instances).
+@[noinline]
+fn vpt_build_blas_stack_both(verts_bytes &u8, vert_count u32, vert_stride uint, indices &u32, raw_tri_cnt u32, out_nodes &VerglasPtBvhNode, max_nodes u32, out_tris &VerglasPtTri, out_tri_count &u32) u32 {
+	prims := unsafe { &VerglasPtPrimInfo(C.__builtin_alloca(sizeof(VerglasPtPrimInfo) * 256)) }
+	raw_tris := unsafe { &VerglasPtTri(C.__builtin_alloca(sizeof(VerglasPtTri) * 256)) }
+	return vpt_build_blas_impl(verts_bytes, vert_count, vert_stride, indices, raw_tri_cnt,
+		out_nodes, max_nodes, out_tris, out_tri_count, prims, raw_tris)
+}
+
+@[noinline]
+fn vpt_build_blas_stack_prims(verts_bytes &u8, vert_count u32, vert_stride uint, indices &u32, raw_tri_cnt u32, out_nodes &VerglasPtBvhNode, max_nodes u32, out_tris &VerglasPtTri, out_tri_count &u32, scratch_tris &VerglasPtTri) u32 {
+	prims := unsafe { &VerglasPtPrimInfo(C.__builtin_alloca(sizeof(VerglasPtPrimInfo) * 256)) }
+	return vpt_build_blas_impl(verts_bytes, vert_count, vert_stride, indices, raw_tri_cnt,
+		out_nodes, max_nodes, out_tris, out_tri_count, prims, scratch_tris)
+}
+
+@[noinline]
+fn vpt_build_blas_stack_tris(verts_bytes &u8, vert_count u32, vert_stride uint, indices &u32, raw_tri_cnt u32, out_nodes &VerglasPtBvhNode, max_nodes u32, out_tris &VerglasPtTri, out_tri_count &u32, scratch_prims &VerglasPtPrimInfo) u32 {
+	raw_tris := unsafe { &VerglasPtTri(C.__builtin_alloca(sizeof(VerglasPtTri) * 256)) }
+	return vpt_build_blas_impl(verts_bytes, vert_count, vert_stride, indices, raw_tri_cnt,
+		out_nodes, max_nodes, out_tris, out_tri_count, scratch_prims, raw_tris)
+}
+
+// Freestanding BLAS builder: caller supplies scratch_prims & scratch_tris (or nil for <= 256 tris).
 @[direct_array_access]
-@[export: 'verglas_pt_build_tlas']
-pub fn verglas_pt_build_tlas(in_insts &VerglasPtInstance, inst_count u32, out_nodes &VerglasPtBvhNode, max_nodes u32, out_insts &VerglasPtInstance, scratch_prims &VerglasPtPrimInfo) u32 {
+@[export: 'verglas_pt_build_blas']
+pub fn verglas_pt_build_blas(verts_bytes &u8, vert_count u32, vert_stride uint, indices &u32, index_count u32, out_nodes &VerglasPtBvhNode, max_nodes u32, out_tris &VerglasPtTri, max_tris u32, out_tri_count &u32, scratch_prims &VerglasPtPrimInfo, scratch_tris &VerglasPtTri) u32 {
 	unsafe {
-		if in_insts == nil || out_nodes == nil || out_insts == nil {
+		if out_tri_count != nil {
+			*out_tri_count = 0
+		}
+		if verts_bytes == nil || indices == nil || out_nodes == nil || out_tris == nil {
 			return 0
 		}
 	}
-	if inst_count == 0 || max_nodes == 0 {
+	if vert_count < 3 || index_count < 3 || vert_stride < 12 || max_nodes == 0 || max_tris == 0 {
 		return 0
 	}
 
-	mut stack_prims := [256]VerglasPtPrimInfo{}
-	mut prims := unsafe { &stack_prims[0] }
-	if unsafe { scratch_prims != nil } {
-		prims = scratch_prims
-	} else if inst_count > 256 {
+	mut raw_tri_cnt := index_count / 3
+	if raw_tri_cnt > max_tris {
+		raw_tri_cnt = max_tris
+	}
+	if raw_tri_cnt == 0 {
 		return 0
 	}
 
+	has_prims := unsafe { scratch_prims != nil }
+	has_tris := unsafe { scratch_tris != nil }
+	if has_prims && has_tris {
+		return vpt_build_blas_impl(verts_bytes, vert_count, vert_stride, indices, raw_tri_cnt,
+			out_nodes, max_nodes, out_tris, out_tri_count, scratch_prims, scratch_tris)
+	}
+	if raw_tri_cnt > 256 {
+		return 0
+	}
+	if !has_prims && !has_tris {
+		return vpt_build_blas_stack_both(verts_bytes, vert_count, vert_stride, indices,
+			raw_tri_cnt, out_nodes, max_nodes, out_tris, out_tri_count)
+	}
+	if !has_prims {
+		return vpt_build_blas_stack_prims(verts_bytes, vert_count, vert_stride, indices,
+			raw_tri_cnt, out_nodes, max_nodes, out_tris, out_tri_count, scratch_tris)
+	}
+	return vpt_build_blas_stack_tris(verts_bytes, vert_count, vert_stride, indices, raw_tri_cnt,
+		out_nodes, max_nodes, out_tris, out_tri_count, scratch_prims)
+}
+
+@[inline]
+@[direct_array_access]
+fn vpt_copy_instance(dst &VerglasPtInstance, src &VerglasPtInstance) {
+	for j := u32(0); j < 4; j++ {
+		unsafe {
+			dst.inv_r0[j] = bits_to_f32(f32_to_bits(src.inv_r0[j]))
+			dst.inv_r1[j] = bits_to_f32(f32_to_bits(src.inv_r1[j]))
+			dst.inv_r2[j] = bits_to_f32(f32_to_bits(src.inv_r2[j]))
+			dst.nrm_r0[j] = bits_to_f32(f32_to_bits(src.nrm_r0[j]))
+			dst.nrm_r1[j] = bits_to_f32(f32_to_bits(src.nrm_r1[j]))
+			dst.nrm_r2[j] = bits_to_f32(f32_to_bits(src.nrm_r2[j]))
+			dst.albedo_rough[j] = bits_to_f32(f32_to_bits(src.albedo_rough[j]))
+			dst.emissive_metal[j] = bits_to_f32(f32_to_bits(src.emissive_metal[j]))
+			dst.aabb_min_id[j] = bits_to_f32(f32_to_bits(src.aabb_min_id[j]))
+			dst.aabb_max_pad[j] = bits_to_f32(f32_to_bits(src.aabb_max_pad[j]))
+		}
+	}
+}
+
+@[direct_array_access]
+fn vpt_build_tlas_impl(in_insts &VerglasPtInstance, inst_count u32, out_nodes &VerglasPtBvhNode, max_nodes u32, out_insts &VerglasPtInstance, prims &VerglasPtPrimInfo) u32 {
 	for i := u32(0); i < inst_count; i++ {
 		ins := unsafe { &in_insts[i] }
 		mnx := ins.aabb_min_id[0]
@@ -1121,10 +1232,39 @@ pub fn verglas_pt_build_tlas(in_insts &VerglasPtInstance, inst_count u32, out_no
 	for i := u32(0); i < inst_count; i++ {
 		unsafe {
 			oi := prims[i].orig_idx
-			out_insts[i] = in_insts[oi]
+			vpt_copy_instance(&out_insts[i], &in_insts[oi])
 		}
 	}
 	return nc
+}
+
+@[noinline]
+fn vpt_build_tlas_stack_prims(in_insts &VerglasPtInstance, inst_count u32, out_nodes &VerglasPtBvhNode, max_nodes u32, out_insts &VerglasPtInstance) u32 {
+	prims := unsafe { &VerglasPtPrimInfo(C.__builtin_alloca(sizeof(VerglasPtPrimInfo) * 256)) }
+	return vpt_build_tlas_impl(in_insts, inst_count, out_nodes, max_nodes, out_insts, prims)
+}
+
+// Freestanding TLAS builder: caller supplies scratch_prims (or nil for <= 256 instances).
+@[direct_array_access]
+@[export: 'verglas_pt_build_tlas']
+pub fn verglas_pt_build_tlas(in_insts &VerglasPtInstance, inst_count u32, out_nodes &VerglasPtBvhNode, max_nodes u32, out_insts &VerglasPtInstance, scratch_prims &VerglasPtPrimInfo) u32 {
+	unsafe {
+		if in_insts == nil || out_nodes == nil || out_insts == nil {
+			return 0
+		}
+	}
+	if inst_count == 0 || max_nodes == 0 {
+		return 0
+	}
+
+	if unsafe { scratch_prims != nil } {
+		return vpt_build_tlas_impl(in_insts, inst_count, out_nodes, max_nodes, out_insts,
+			scratch_prims)
+	}
+	if inst_count > 256 {
+		return 0
+	}
+	return vpt_build_tlas_stack_prims(in_insts, inst_count, out_nodes, max_nodes, out_insts)
 }
 
 // Invert 3x4 affine column-major matrix & compute exact Arvo (1990) world AABB.
@@ -1211,9 +1351,18 @@ pub fn verglas_pt_fill_instance_xform(model_m &f32, lmin_x f32, lmin_y f32, lmin
 	}
 
 	unsafe {
-		dst.inv_r0 = [i00, i01, i02, itx]!
-		dst.inv_r1 = [i10, i11, i12, ity]!
-		dst.inv_r2 = [i20, i21, i22, itz]!
+		dst.inv_r0[0] = i00
+		dst.inv_r0[1] = i01
+		dst.inv_r0[2] = i02
+		dst.inv_r0[3] = itx
+		dst.inv_r1[0] = i10
+		dst.inv_r1[1] = i11
+		dst.inv_r1[2] = i12
+		dst.inv_r1[3] = ity
+		dst.inv_r2[0] = i20
+		dst.inv_r2[1] = i21
+		dst.inv_r2[2] = i22
+		dst.inv_r2[3] = itz
 
 		dst.nrm_r0[0] = i00
 		dst.nrm_r0[1] = i10
@@ -1323,8 +1472,7 @@ fn vpt_ray_aabb_cpu(ox f32, oy f32, oz f32, dx f32, dy f32, dz f32, n &VerglasPt
 }
 
 @[direct_array_access]
-@[export: 'verglas_pt_trace_tlas_cpu']
-pub fn verglas_pt_trace_tlas_cpu(ox f32, oy f32, oz f32, dx f32, dy f32, dz f32, tmin f32, tmax_in f32, tlas_nodes &VerglasPtBvhNode, tlas_node_cnt u32, tlas_insts &VerglasPtInstance, blas_nodes &VerglasPtBvhNode, blas_tris &VerglasPtTri, any_hit u32) VerglasPtHitCpu {
+fn vpt_trace_tlas_cpu_impl(ox f32, oy f32, oz f32, dx f32, dy f32, dz f32, tmin f32, tmax_in f32, tlas_nodes &VerglasPtBvhNode, tlas_node_cnt u32, tlas_insts &VerglasPtInstance, blas_nodes &VerglasPtBvhNode, blas_node_cnt u32, blas_tris &VerglasPtTri, blas_tri_cnt u32, any_hit u32, check_blas_bounds bool) VerglasPtHitCpu {
 	mut res := VerglasPtHitCpu{
 		t:  tmax_in
 		ny: 1.0
@@ -1334,10 +1482,11 @@ pub fn verglas_pt_trace_tlas_cpu(ox f32, oy f32, oz f32, dx f32, dy f32, dz f32,
 			return res
 		}
 	}
-	if tlas_node_cnt == 0 || !vpt_isfinite_f32(ox) || !vpt_isfinite_f32(oy)
-		|| !vpt_isfinite_f32(oz) || !vpt_isfinite_f32(dx) || !vpt_isfinite_f32(dy)
-		|| !vpt_isfinite_f32(dz) || !vpt_isfinite_f32(tmin) || !vpt_isfinite_f32(tmax_in)
-		|| tmax_in <= tmin || (dx == 0.0 && dy == 0.0 && dz == 0.0) {
+	if tlas_node_cnt == 0 || (check_blas_bounds && (blas_node_cnt == 0 || blas_tri_cnt == 0))
+		|| !vpt_isfinite_f32(ox) || !vpt_isfinite_f32(oy) || !vpt_isfinite_f32(oz)
+		|| !vpt_isfinite_f32(dx) || !vpt_isfinite_f32(dy) || !vpt_isfinite_f32(dz)
+		|| !vpt_isfinite_f32(tmin) || !vpt_isfinite_f32(tmax_in) || tmax_in <= tmin
+		|| (dx == 0.0 && dy == 0.0 && dz == 0.0) {
 		return res
 	}
 
@@ -1346,14 +1495,16 @@ pub fn verglas_pt_trace_tlas_cpu(ox f32, oy f32, oz f32, dx f32, dy f32, dz f32,
 		return res
 	}
 
-	mut tstack := [128]u32{}
-	mut bstack := [128]u32{}
+	tstack := unsafe { &u32(C.__builtin_alloca(sizeof(u32) * 128)) }
+	bstack := unsafe { &u32(C.__builtin_alloca(sizeof(u32) * 128)) }
 	mut tsp := u32(1)
-	tstack[0] = 0
+	unsafe {
+		tstack[0] = 0
+	}
 
 	for tsp > 0 {
 		tsp--
-		ni := tstack[tsp]
+		ni := unsafe { tstack[tsp] }
 		nd := unsafe { &tlas_nodes[ni] }
 		if nd.prim_count > 0 {
 			for ii := u32(0); ii < nd.prim_count; ii++ {
@@ -1361,7 +1512,11 @@ pub fn verglas_pt_trace_tlas_cpu(ox f32, oy f32, oz f32, dx f32, dy f32, dz f32,
 				ins := unsafe { &tlas_insts[inst_id] }
 				ifl := f32_to_bits(ins.nrm_r2[3])
 				if any_hit == 0 || (ifl & vpt_inst_flag_cast_shadow) != 0 {
+					double_sided := (ifl & vpt_inst_flag_double_sided) != 0
 					broot := f32_to_bits(ins.nrm_r0[3])
+					if check_blas_bounds && broot >= blas_node_cnt {
+						continue
+					}
 					btri_base := f32_to_bits(ins.nrm_r1[3])
 					lox := ins.inv_r0[0] * ox + ins.inv_r0[1] * oy + ins.inv_r0[2] * oz + ins.inv_r0[3]
 					loy := ins.inv_r1[0] * ox + ins.inv_r1[1] * oy + ins.inv_r1[2] * oz + ins.inv_r1[3]
@@ -1377,20 +1532,32 @@ pub fn verglas_pt_trace_tlas_cpu(ox f32, oy f32, oz f32, dx f32, dy f32, dz f32,
 					if vpt_isfinite_f32(vpt_ray_aabb_cpu(lox, loy, loz, ldx, ldy, ldz, unsafe { &blas_nodes[broot] },
 						tmin, res.t)) {
 						mut bsp := u32(1)
-						bstack[0] = broot
+						unsafe {
+							bstack[0] = broot
+						}
 						for bsp > 0 {
 							bsp--
-							bni := bstack[bsp]
+							bni := unsafe { bstack[bsp] }
 							bnd := unsafe { &blas_nodes[bni] }
 							if bnd.prim_count > 0 {
+								tri_base_64 := u64(btri_base) + u64(bnd.left_first)
 								for ti := u32(0); ti < bnd.prim_count; ti++ {
-									tri_id := btri_base + bnd.left_first + ti
+									tri_id_64 := tri_base_64 + u64(ti)
+									if check_blas_bounds && tri_id_64 >= u64(blas_tri_cnt) {
+										break
+									}
+									tri_id := u32(tri_id_64)
 									tr := unsafe { &blas_tris[tri_id] }
 									px := ldy * tr.e2[2] - ldz * tr.e2[1]
 									py := ldz * tr.e2[0] - ldx * tr.e2[2]
 									pz := ldx * tr.e2[1] - ldy * tr.e2[0]
 									det := tr.e1[0] * px + tr.e1[1] * py + tr.e1[2] * pz
-									if vpt_isfinite_f32(det) && vpt_abs_f32(det) > 0.0000001 {
+									det_ok := if double_sided {
+										vpt_isfinite_f32(det) && vpt_abs_f32(det) > 0.0000001
+									} else {
+										vpt_isfinite_f32(det) && det > 0.0000001
+									}
+									if det_ok {
 										inv_d := f32(1.0) / det
 										tx := lox - tr.v0[0]
 										ty := loy - tr.v0[1]
@@ -1430,7 +1597,8 @@ pub fn verglas_pt_trace_tlas_cpu(ox f32, oy f32, oz f32, dx f32, dy f32, dz f32,
 														wny = 1.0
 														wnz = 0.0
 													}
-													if (wnx * dx + wny * dy + wnz * dz) > 0.0 {
+													if double_sided
+														&& (wnx * dx + wny * dy + wnz * dz) > 0.0 {
 														wnx = -wnx
 														wny = -wny
 														wnz = -wnz
@@ -1447,8 +1615,14 @@ pub fn verglas_pt_trace_tlas_cpu(ox f32, oy f32, oz f32, dx f32, dy f32, dz f32,
 									}
 								}
 							} else {
-								lc := broot + bnd.left_first
-								rc := lc + 1
+								lc_64 := u64(broot) + u64(bnd.left_first)
+								rc_64 := lc_64 + 1
+								if check_blas_bounds
+									&& (lc_64 >= u64(blas_node_cnt) || rc_64 >= u64(blas_node_cnt)) {
+									continue
+								}
+								lc := u32(lc_64)
+								rc := u32(rc_64)
 								tl := vpt_ray_aabb_cpu(lox, loy, loz, ldx, ldy, ldz,
 									unsafe { &blas_nodes[lc] }, tmin, res.t)
 								tr_t := vpt_ray_aabb_cpu(lox, loy, loz, ldx, ldy, ldz,
@@ -1456,33 +1630,36 @@ pub fn verglas_pt_trace_tlas_cpu(ox f32, oy f32, oz f32, dx f32, dy f32, dz f32,
 								hit_l := vpt_isfinite_f32(tl)
 								hit_r := vpt_isfinite_f32(tr_t)
 								if hit_l && hit_r {
-									if tl < tr_t {
-										if bsp < 128 {
-											bstack[bsp] = rc
-											bsp++
+									mut near_c := lc
+									mut far_c := rc
+									if tr_t < tl {
+										near_c = rc
+										far_c = lc
+									}
+									if bsp + 1 < 128 {
+										unsafe {
+											bstack[bsp] = far_c
 										}
-										if bsp < 128 {
-											bstack[bsp] = lc
-											bsp++
+										bsp++
+									}
+									if bsp < 128 {
+										unsafe {
+											bstack[bsp] = near_c
 										}
-									} else {
-										if bsp < 128 {
-											bstack[bsp] = lc
-											bsp++
-										}
-										if bsp < 128 {
-											bstack[bsp] = rc
-											bsp++
-										}
+										bsp++
 									}
 								} else if hit_l {
 									if bsp < 128 {
-										bstack[bsp] = lc
+										unsafe {
+											bstack[bsp] = lc
+										}
 										bsp++
 									}
 								} else if hit_r {
 									if bsp < 128 {
-										bstack[bsp] = rc
+										unsafe {
+											bstack[bsp] = rc
+										}
 										bsp++
 									}
 								}
@@ -1504,39 +1681,58 @@ pub fn verglas_pt_trace_tlas_cpu(ox f32, oy f32, oz f32, dx f32, dy f32, dz f32,
 			hit_l := vpt_isfinite_f32(tl)
 			hit_r := vpt_isfinite_f32(tr_t)
 			if hit_l && hit_r {
-				if tl < tr_t {
-					if tsp < 128 {
-						tstack[tsp] = rc
-						tsp++
+				mut near_c := lc
+				mut far_c := rc
+				if tr_t < tl {
+					near_c = rc
+					far_c = lc
+				}
+				if tsp + 1 < 128 {
+					unsafe {
+						tstack[tsp] = far_c
 					}
-					if tsp < 128 {
-						tstack[tsp] = lc
-						tsp++
+					tsp++
+				}
+				if tsp < 128 {
+					unsafe {
+						tstack[tsp] = near_c
 					}
-				} else {
-					if tsp < 128 {
-						tstack[tsp] = lc
-						tsp++
-					}
-					if tsp < 128 {
-						tstack[tsp] = rc
-						tsp++
-					}
+					tsp++
 				}
 			} else if hit_l {
 				if tsp < 128 {
-					tstack[tsp] = lc
+					unsafe {
+						tstack[tsp] = lc
+					}
 					tsp++
 				}
 			} else if hit_r {
 				if tsp < 128 {
-					tstack[tsp] = rc
+					unsafe {
+						tstack[tsp] = rc
+					}
 					tsp++
 				}
 			}
 		}
 	}
 	return res
+}
+
+@[direct_array_access]
+@[export: 'verglas_pt_trace_tlas_cpu']
+pub fn verglas_pt_trace_tlas_cpu(ox f32, oy f32, oz f32, dx f32, dy f32, dz f32, tmin f32, tmax_in f32, tlas_nodes &VerglasPtBvhNode, tlas_node_cnt u32, tlas_insts &VerglasPtInstance, blas_nodes &VerglasPtBvhNode, blas_tris &VerglasPtTri, any_hit u32) VerglasPtHitCpu {
+	return vpt_trace_tlas_cpu_impl(ox, oy, oz, dx, dy, dz, tmin, tmax_in, tlas_nodes,
+		tlas_node_cnt, tlas_insts, blas_nodes, u32(0xffffffff), blas_tris, u32(0xffffffff),
+		any_hit, false)
+}
+
+@[direct_array_access]
+@[export: 'verglas_pt_trace_tlas_cpu_ex']
+pub fn verglas_pt_trace_tlas_cpu_ex(ox f32, oy f32, oz f32, dx f32, dy f32, dz f32, tmin f32, tmax_in f32, tlas_nodes &VerglasPtBvhNode, tlas_node_cnt u32, tlas_insts &VerglasPtInstance, blas_nodes &VerglasPtBvhNode, blas_node_cnt u32, blas_tris &VerglasPtTri, blas_tri_cnt u32, any_hit u32) VerglasPtHitCpu {
+	return vpt_trace_tlas_cpu_impl(ox, oy, oz, dx, dy, dz, tmin, tmax_in, tlas_nodes,
+		tlas_node_cnt, tlas_insts, blas_nodes, blas_node_cnt, blas_tris, blas_tri_cnt,
+		any_hit, true)
 }
 
 // ── Cascaded World-Space L1 SH Irradiance Probe Helpers ──────────────────────
@@ -1601,18 +1797,18 @@ pub fn verglas_pt_update_probe_cascades(cam_x f32, cam_y f32, cam_z f32, io_c0_o
 		}
 		return 0
 	}
-	mut new_c0 := [4]i32{}
-	mut new_c1 := [4]i32{}
-	verglas_pt_probe_snap_origin(cam_x, cam_y, cam_z, vpt_probe_spacing_c0, unsafe { &new_c0[0] })
-	verglas_pt_probe_snap_origin(cam_x, cam_y, cam_z, vpt_probe_spacing_c1, unsafe { &new_c1[0] })
+	mut new_c0 := VptI32x4{}
+	mut new_c1 := VptI32x4{}
+	verglas_pt_probe_snap_origin(cam_x, cam_y, cam_z, vpt_probe_spacing_c0, unsafe { &new_c0.d[0] })
+	verglas_pt_probe_snap_origin(cam_x, cam_y, cam_z, vpt_probe_spacing_c1, unsafe { &new_c1.d[0] })
 
 	if reset_all != 0 {
 		for i := 0; i < 4; i++ {
 			unsafe {
-				io_c0_origin[i] = new_c0[i]
-				io_c1_origin[i] = new_c1[i]
-				out_c0_prev[i] = new_c0[i]
-				out_c1_prev[i] = new_c1[i]
+				io_c0_origin[i] = new_c0.d[i]
+				io_c1_origin[i] = new_c1.d[i]
+				out_c0_prev[i] = new_c0.d[i]
+				out_c1_prev[i] = new_c1.d[i]
 			}
 		}
 		return vpt_probe_total_count
@@ -1622,8 +1818,8 @@ pub fn verglas_pt_update_probe_cascades(cam_x f32, cam_y f32, cam_z f32, io_c0_o
 		unsafe {
 			out_c0_prev[i] = io_c0_origin[i]
 			out_c1_prev[i] = io_c1_origin[i]
-			io_c0_origin[i] = new_c0[i]
-			io_c1_origin[i] = new_c1[i]
+			io_c0_origin[i] = new_c0.d[i]
+			io_c1_origin[i] = new_c1.d[i]
 		}
 	}
 

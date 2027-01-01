@@ -1,60 +1,50 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 buntatoes
 #
-# verglas_bench: CPU throughput benchmark for Verglas core math across
-# 1080p, 1440p, and 4K Quality (1.5x) presets.
+# verglas_bench: CPU throughput benchmark for Verglas core math and runtime
+# helper modules across 1080p, 1440p, and 4K Quality (1.5x) presets.
 #
-# Benchmarks actual exported functions from verglas.hln:
-#   - verglas_scaled_extent
-#   - verglas_jitter_offset
-#   - verglas_apply_jitter_mat4
-#   - verglas_reproject_uv
-#   - verglas_temporal_clamp_ycocg
+# Supports human-readable output (default) and structured JSON (--json).
+# Compiled with: hlc -O3 --no-gc -I src tools/verglas_bench.hln -o <out>
 
 import "std/time" as tm
 import verglas
+import verglas_drs
+import verglas_cut_detect
+import verglas_masks
+import verglas_optflow
+import verglas_pacing
+import verglas_framegen_bridge
 
 extern "C" def c_printf(fmt: Ptr[U8], ...) -> I32 = "printf"
+extern "C" def hl_argc() -> I32 = "hl_argc"
+extern "C" def hl_argv(idx: I32) -> Ptr[U8] = "hl_argv"
+extern "C" def hl_os_name() -> Ptr[U8] = "hl_os_name"
+extern "C" def hl_arch_name() -> Ptr[U8] = "hl_arch_name"
 
 const bench_warmup_iters: U32 = 50000
 const bench_timed_iters: U32 = 1000000
-const bench_clamp_iters: U32 = 250000
+const bench_heavy_iters: U32 = 250000
 const bench_quality_preset: U32 = 2
 
-@[cfg(linux)]
-def platform_os() -> Ptr[U8]
-  "linux"
+@[nogc]
+def cstr_eq(a: Ptr[U8], b: Ptr[U8]) -> Bool
+  i: Usize = 0
+  while true
+    ca = a[i]
+    cb = b[i]
+    if ca != cb
+      return false
+    end
+    if ca == 0
+      return true
+    end
+    i += 1
+  end
+  false
 end
 
-@[cfg(freebsd)]
-def platform_os() -> Ptr[U8]
-  "freebsd"
-end
-
-@[cfg(macos)]
-def platform_os() -> Ptr[U8]
-  "macos"
-end
-
-@[cfg(windows)]
-def platform_os() -> Ptr[U8]
-  "windows"
-end
-
-@[cfg(x86_64)]
-def platform_arch() -> Ptr[U8]
-  "x86_64"
-end
-
-@[cfg(aarch64)]
-def platform_arch() -> Ptr[U8]
-  "aarch64"
-end
-
-def report_platform() -> Void
-  c_printf("platform: %s %s\n", platform_os(), platform_arch())
-end
-
+@[nogc]
 def bench_base_projection() -> verglas.VerglasMat4
   proj = verglas.VerglasMat4.zero()
   proj.m[0] = 1.81066
@@ -65,7 +55,16 @@ def bench_base_projection() -> verglas.VerglasMat4
   proj
 end
 
-def print_row(label: Ptr[U8], iters: U32, elapsed_ns: I64) -> Void
+@[nogc]
+def emit_row(
+  json_mode: Bool,
+  first_row: Ptr[Bool],
+  mod_name: Ptr[U8],
+  label: Ptr[U8],
+  warmup: U32,
+  iters: U32,
+  elapsed_ns: I64
+) -> Void
   ns_f: F64 = elapsed_ns.to_f64
   it_f: F64 = iters.to_f64
   ns_per_call: F64 = ns_f / it_f
@@ -73,13 +72,75 @@ def print_row(label: Ptr[U8], iters: U32, elapsed_ns: I64) -> Void
   if ns_f > 0.0
     mcalls_per_s = (it_f * 1000.0) / ns_f
   end
-  c_printf("  %-28s %8u calls  %8.2f ns/call  %8.2f Mcalls/s\n", label, iters, ns_per_call, mcalls_per_s)
+  if json_mode
+    if !first_row[0]
+      c_printf(",\n")
+    end
+    first_row[0] = false
+    c_printf(
+      "        {\"name\": \"%s\", \"module\": \"%s\", \"warmup_iters\": %u, \"timed_iters\": %u, \"elapsed_ns\": %lld, \"ns_per_call\": %.4f, \"mcalls_per_s\": %.4f}",
+      label, mod_name, warmup, iters, elapsed_ns, ns_per_call, mcalls_per_s
+    )
+  else
+    c_printf("  %-32s %8u calls  %8.2f ns/call  %8.2f Mcalls/s\n", label, iters, ns_per_call, mcalls_per_s)
+  end
 end
 
-def bench_preset(preset_name: Ptr[U8], out_w: U32, out_h: U32, sink: Ptr[F64]) -> Void
-  ren: verglas.VerglasExtent = verglas.verglas_scaled_extent(out_w, out_h, bench_quality_preset)
-  c_printf("\n[%s] output=%ux%u render=%ux%u (Quality 1.5x)\n", preset_name, out_w, out_h, ren.width, ren.height)
+@[nogc]
+def emit_module_row(
+  json_mode: Bool,
+  first_row: Ptr[Bool],
+  mod_name: Ptr[U8],
+  label: Ptr[U8],
+  warmup: U32,
+  iters: U32,
+  elapsed_ns: I64
+) -> Void
+  ns_f: F64 = elapsed_ns.to_f64
+  it_f: F64 = iters.to_f64
+  ns_per_call: F64 = ns_f / it_f
+  mcalls_per_s: F64 = 0.0
+  if ns_f > 0.0
+    mcalls_per_s = (it_f * 1000.0) / ns_f
+  end
+  if json_mode
+    if !first_row[0]
+      c_printf(",\n")
+    end
+    first_row[0] = false
+    c_printf(
+      "    {\"name\": \"%s\", \"module\": \"%s\", \"warmup_iters\": %u, \"timed_iters\": %u, \"elapsed_ns\": %lld, \"ns_per_call\": %.4f, \"mcalls_per_s\": %.4f}",
+      label, mod_name, warmup, iters, elapsed_ns, ns_per_call, mcalls_per_s
+    )
+  else
+    c_printf("  %-32s %8u calls  %8.2f ns/call  %8.2f Mcalls/s\n", label, iters, ns_per_call, mcalls_per_s)
+  end
+end
 
+@[nogc]
+def bench_preset(
+  json_mode: Bool,
+  first_preset: Ptr[Bool],
+  preset_name: Ptr[U8],
+  out_w: U32,
+  out_h: U32,
+  sink: Ptr[F64]
+) -> Void
+  ren: verglas.VerglasExtent = verglas.verglas_scaled_extent(out_w, out_h, bench_quality_preset)
+  if json_mode
+    if !first_preset[0]
+      c_printf(",\n")
+    end
+    first_preset[0] = false
+    c_printf(
+      "    {\n      \"preset\": \"%s\",\n      \"output_width\": %u,\n      \"output_height\": %u,\n      \"render_width\": %u,\n      \"render_height\": %u,\n      \"benchmarks\": [\n",
+      preset_name, out_w, out_h, ren.width, ren.height
+    )
+  else
+    c_printf("\n[%s] output=%ux%u render=%ux%u (Quality 1.5x)\n", preset_name, out_w, out_h, ren.width, ren.height)
+  end
+
+  first_row: Bool = true
   acc: F64 = 0.0
 
   # 1. verglas_scaled_extent
@@ -97,7 +158,7 @@ def bench_preset(preset_name: Ptr[U8], out_w: U32, out_h: U32, sink: Ptr[F64]) -
     i += 1
   end
   t1: I64 = tm.monotonic_ns()
-  print_row("verglas_scaled_extent", bench_timed_iters, t1 - t0)
+  emit_row(json_mode, &first_row, "verglas", "verglas_scaled_extent", bench_warmup_iters, bench_timed_iters, t1 - t0)
 
   # 2. verglas_jitter_offset
   jx: F32 = 0.0
@@ -116,7 +177,7 @@ def bench_preset(preset_name: Ptr[U8], out_w: U32, out_h: U32, sink: Ptr[F64]) -
     i += 1
   end
   t1 = tm.monotonic_ns()
-  print_row("verglas_jitter_offset", bench_timed_iters, t1 - t0)
+  emit_row(json_mode, &first_row, "verglas", "verglas_jitter_offset", bench_warmup_iters, bench_timed_iters, t1 - t0)
 
   # 3. verglas_apply_jitter_mat4
   # Reset projection each iteration so m[8]/m[9] do not accumulate across calls.
@@ -136,7 +197,7 @@ def bench_preset(preset_name: Ptr[U8], out_w: U32, out_h: U32, sink: Ptr[F64]) -
     i += 1
   end
   t1 = tm.monotonic_ns()
-  print_row("verglas_apply_jitter_mat4", bench_timed_iters, t1 - t0)
+  emit_row(json_mode, &first_row, "verglas", "verglas_apply_jitter_mat4", bench_warmup_iters, bench_timed_iters, t1 - t0)
 
   # 4. verglas_reproject_uv
   i = 0
@@ -161,7 +222,7 @@ def bench_preset(preset_name: Ptr[U8], out_w: U32, out_h: U32, sink: Ptr[F64]) -
     i += 1
   end
   t1 = tm.monotonic_ns()
-  print_row("verglas_reproject_uv", bench_timed_iters, t1 - t0)
+  emit_row(json_mode, &first_row, "verglas", "verglas_reproject_uv", bench_warmup_iters, bench_timed_iters, t1 - t0)
 
   # 5. verglas_temporal_clamp_ycocg (9-sample 3x3 neighborhood)
   samples = StaticArray[F32, 27].zero()
@@ -183,7 +244,7 @@ def bench_preset(preset_name: Ptr[U8], out_w: U32, out_h: U32, sink: Ptr[F64]) -
   end
   t0 = tm.monotonic_ns()
   i = 0
-  while i < bench_clamp_iters
+  while i < bench_heavy_iters
     cr: verglas.VerglasColorClampResult = verglas.verglas_temporal_clamp_ycocg(
       0.9, 0.4, 0.2, &samples[0], 9, 1.25, 12.0, 12.1, 0.05, 0.2
     )
@@ -191,19 +252,392 @@ def bench_preset(preset_name: Ptr[U8], out_w: U32, out_h: U32, sink: Ptr[F64]) -
     i += 1
   end
   t1 = tm.monotonic_ns()
-  print_row("verglas_temporal_clamp_ycocg", bench_clamp_iters, t1 - t0)
+  emit_row(json_mode, &first_row, "verglas", "verglas_temporal_clamp_ycocg", bench_warmup_iters, bench_heavy_iters, t1 - t0)
 
+  if json_mode
+    c_printf("\n      ]\n    }")
+  end
   sink[0] = sink[0] + acc
 end
 
+@[nogc]
+def bench_modules(json_mode: Bool, sink: Ptr[F64]) -> Void
+  if json_mode
+    c_printf("  \"modules\": [\n")
+  else
+    c_printf("\n[modules] DRS, cut-detect, masks, optflow, pacing, framegen-bridge\n")
+  end
+
+  first_row: Bool = true
+  acc: F64 = 0.0
+  i: U32 = 0
+  t0: I64 = 0
+  t1: I64 = 0
+
+  # 1. verglas_drs: vdrs_step + vdrs_scaled_extent
+  drs_cfg = verglas_drs.vdrs_default_config(60)
+  drs_state = verglas_drs.VerglasDrsState.zero()
+  verglas_drs.vdrs_init(&drs_state, &drs_cfg, 2560, 1440)
+  i = 0
+  while i < bench_warmup_iters
+    ms: F32 = 12.5 + (i & 7).to_f32 * 0.5
+    _ = verglas_drs.vdrs_step(&drs_state, &drs_cfg, ms, 2560, 1440)
+    acc = acc + drs_state.current_ratio.to_f64
+    i += 1
+  end
+  t0 = tm.monotonic_ns()
+  i = 0
+  while i < bench_heavy_iters
+    ms: F32 = 12.5 + (i & 7).to_f32 * 0.5
+    _ = verglas_drs.vdrs_step(&drs_state, &drs_cfg, ms, 2560, 1440)
+    acc = acc + drs_state.current_ratio.to_f64
+    i += 1
+  end
+  t1 = tm.monotonic_ns()
+  emit_module_row(json_mode, &first_row, "verglas_drs", "vdrs_step", bench_warmup_iters, bench_heavy_iters, t1 - t0)
+
+  i = 0
+  while i < bench_warmup_iters
+    ratio: F32 = 1.0 + (i & 15).to_f32 * 0.125
+    ext = verglas_drs.vdrs_scaled_extent(3840, 2160, ratio)
+    acc = acc + ext.width.to_f64
+    i += 1
+  end
+  t0 = tm.monotonic_ns()
+  i = 0
+  while i < bench_timed_iters
+    ratio: F32 = 1.0 + (i & 15).to_f32 * 0.125
+    ext = verglas_drs.vdrs_scaled_extent(3840, 2160, ratio)
+    acc = acc + ext.width.to_f64
+    i += 1
+  end
+  t1 = tm.monotonic_ns()
+  emit_module_row(json_mode, &first_row, "verglas_drs", "vdrs_scaled_extent", bench_warmup_iters, bench_timed_iters, t1 - t0)
+
+  # 2. verglas_cut_detect: vcd_evaluate
+  cd_cfg = verglas_cut_detect.vcd_default_config()
+  cd_state = verglas_cut_detect.vcd_init_state()
+  snap = verglas_cut_detect.VerglasCameraSnapshot {
+    pos_x: 0.0,
+    pos_y: 1.7,
+    pos_z: 0.0,
+    fwd_x: 0.0,
+    fwd_y: 0.0,
+    fwd_z: -1.0,
+    fov_y_deg: 60.0,
+    exposure: 1.0,
+    tod_hours: 12.0,
+    render_w: 1706,
+    render_h: 960,
+    output_w: 2560,
+    output_h: 1440
+  }
+  i = 0
+  while i < bench_warmup_iters
+    snap.pos_x = snap.pos_x + 0.05
+    snap.exposure = 1.0 + (i & 7).to_f32 * 0.02
+    snap.tod_hours = 12.0 + (i & 31).to_f32 * 0.005
+    res = verglas_cut_detect.vcd_evaluate(&cd_state, &cd_cfg, &snap)
+    acc = acc + res.reason_mask.to_f64 + res.frames_since_reset.to_f64
+    i += 1
+  end
+  t0 = tm.monotonic_ns()
+  i = 0
+  while i < bench_heavy_iters
+    snap.pos_x = snap.pos_x + 0.05
+    snap.exposure = 1.0 + (i & 7).to_f32 * 0.02
+    snap.tod_hours = 12.0 + (i & 31).to_f32 * 0.005
+    res = verglas_cut_detect.vcd_evaluate(&cd_state, &cd_cfg, &snap)
+    acc = acc + res.reason_mask.to_f64 + res.frames_since_reset.to_f64
+    i += 1
+  end
+  t1 = tm.monotonic_ns()
+  emit_module_row(json_mode, &first_row, "verglas_cut_detect", "vcd_evaluate", bench_warmup_iters, bench_heavy_iters, t1 - t0)
+
+  # 3. verglas_masks: vmask_eval_emissive_r, vmask_eval_thin_edge_b2, vmask_combine_history_weight
+  mask_pc = verglas_masks.vmask_push_default(1706, 960, 2560, 1440)
+  c_mid = verglas_masks.VerglasRgb { r: 4.5, g: 1.2, b: 0.4 }
+  c_n = verglas_masks.VerglasRgb { r: 0.8, g: 0.7, b: 0.6 }
+  c_s = verglas_masks.VerglasRgb { r: 0.7, g: 0.7, b: 0.6 }
+  c_w = verglas_masks.VerglasRgb { r: 0.9, g: 0.8, b: 0.6 }
+  c_e = verglas_masks.VerglasRgb { r: 0.75, g: 0.7, b: 0.65 }
+  i = 0
+  while i < bench_warmup_iters
+    c_mid.r = 2.0 + (i & 15).to_f32 * 0.25
+    mr = verglas_masks.vmask_eval_emissive_r(c_mid, c_n, c_s, c_w, c_e, 0.0, &mask_pc)
+    acc = acc + mr.to_f64
+    i += 1
+  end
+  t0 = tm.monotonic_ns()
+  i = 0
+  while i < bench_heavy_iters
+    c_mid.r = 2.0 + (i & 15).to_f32 * 0.25
+    mr = verglas_masks.vmask_eval_emissive_r(c_mid, c_n, c_s, c_w, c_e, 0.0, &mask_pc)
+    acc = acc + mr.to_f64
+    i += 1
+  end
+  t1 = tm.monotonic_ns()
+  emit_module_row(json_mode, &first_row, "verglas_masks", "vmask_eval_emissive_r", bench_warmup_iters, bench_heavy_iters, t1 - t0)
+
+  i = 0
+  while i < bench_warmup_iters
+    dc: F32 = 0.25 + (i & 7).to_f32 * 0.01
+    tb = verglas_masks.vmask_eval_thin_edge_b2(
+      dc, 0.85, 0.85, 0.85, 0.85,
+      0.88, 0.88, 0.88, 0.88,
+      1.2, 0.3, 0.3, 0.3, 0.3,
+      1.0, 0.05, 0.0, &mask_pc
+    )
+    acc = acc + tb.to_f64
+    i += 1
+  end
+  t0 = tm.monotonic_ns()
+  i = 0
+  while i < bench_heavy_iters
+    dc: F32 = 0.25 + (i & 7).to_f32 * 0.01
+    tb = verglas_masks.vmask_eval_thin_edge_b2(
+      dc, 0.85, 0.85, 0.85, 0.85,
+      0.88, 0.88, 0.88, 0.88,
+      1.2, 0.3, 0.3, 0.3, 0.3,
+      1.0, 0.05, 0.0, &mask_pc
+    )
+    acc = acc + tb.to_f64
+    i += 1
+  end
+  t1 = tm.monotonic_ns()
+  emit_module_row(json_mode, &first_row, "verglas_masks", "vmask_eval_thin_edge_b2", bench_warmup_iters, bench_heavy_iters, t1 - t0)
+
+  i = 0
+  while i < bench_warmup_iters
+    rr_f: F32 = (i & 15).to_f32 * 0.05
+    hw = verglas_masks.vmask_combine_history_weight(0.88, rr_f, 0.2, 0.4, 0.9, 0.05, 0.1)
+    acc = acc + hw.to_f64
+    i += 1
+  end
+  t0 = tm.monotonic_ns()
+  i = 0
+  while i < bench_timed_iters
+    rr_f: F32 = (i & 15).to_f32 * 0.05
+    hw = verglas_masks.vmask_combine_history_weight(0.88, rr_f, 0.2, 0.4, 0.9, 0.05, 0.1)
+    acc = acc + hw.to_f64
+    i += 1
+  end
+  t1 = tm.monotonic_ns()
+  emit_module_row(json_mode, &first_row, "verglas_masks", "vmask_combine_history_weight", bench_warmup_iters, bench_timed_iters, t1 - t0)
+
+  # 4. verglas_optflow: vof_horn_schunck_step, vof_structure_tensor_confidence, vof_evaluate_fallback
+  i = 0
+  while i < bench_warmup_iters
+    it_v: F32 = -0.12 + (i & 7).to_f32 * 0.01
+    fs = verglas_optflow.vof_horn_schunck_step(1.25, -0.5, 0.4, 0.2, it_v, 0.005, 16.0)
+    acc = acc + fs.u.to_f64 + fs.confidence.to_f64
+    i += 1
+  end
+  t0 = tm.monotonic_ns()
+  i = 0
+  while i < bench_heavy_iters
+    it_v: F32 = -0.12 + (i & 7).to_f32 * 0.01
+    fs = verglas_optflow.vof_horn_schunck_step(1.25, -0.5, 0.4, 0.2, it_v, 0.005, 16.0)
+    acc = acc + fs.u.to_f64 + fs.confidence.to_f64
+    i += 1
+  end
+  t1 = tm.monotonic_ns()
+  emit_module_row(json_mode, &first_row, "verglas_optflow", "vof_horn_schunck_step", bench_warmup_iters, bench_heavy_iters, t1 - t0)
+
+  i = 0
+  while i < bench_warmup_iters
+    jxx: F32 = 0.04 + (i & 15).to_f32 * 0.005
+    sc = verglas_optflow.vof_structure_tensor_confidence(jxx, 0.01, 0.03, 0.02, 0.001)
+    acc = acc + sc.to_f64
+    i += 1
+  end
+  t0 = tm.monotonic_ns()
+  i = 0
+  while i < bench_heavy_iters
+    jxx: F32 = 0.04 + (i & 15).to_f32 * 0.005
+    sc = verglas_optflow.vof_structure_tensor_confidence(jxx, 0.01, 0.03, 0.02, 0.001)
+    acc = acc + sc.to_f64
+    i += 1
+  end
+  t1 = tm.monotonic_ns()
+  emit_module_row(json_mode, &first_row, "verglas_optflow", "vof_structure_tensor_confidence", bench_warmup_iters, bench_heavy_iters, t1 - t0)
+
+  i = 0
+  while i < bench_warmup_iters
+    fc: F32 = 0.2 + (i & 7).to_f32 * 0.1
+    fb = verglas_optflow.vof_evaluate_fallback(0.3, 0.4, 0.5, 0.6, 0.5, 0.4, 0.45, 0.45, 0.45, 0.5, fc, 0.15, 0.1)
+    acc = acc + fb.r.to_f64 + fb.warp_mix.to_f64
+    i += 1
+  end
+  t0 = tm.monotonic_ns()
+  i = 0
+  while i < bench_timed_iters
+    fc: F32 = 0.2 + (i & 7).to_f32 * 0.1
+    fb = verglas_optflow.vof_evaluate_fallback(0.3, 0.4, 0.5, 0.6, 0.5, 0.4, 0.45, 0.45, 0.45, 0.5, fc, 0.15, 0.1)
+    acc = acc + fb.r.to_f64 + fb.warp_mix.to_f64
+    i += 1
+  end
+  t1 = tm.monotonic_ns()
+  emit_module_row(json_mode, &first_row, "verglas_optflow", "vof_evaluate_fallback", bench_warmup_iters, bench_timed_iters, t1 - t0)
+
+  # 5. verglas_pacing: vpc_step_frame, vpc_check_exposure_reset
+  pc_cfg = verglas_pacing.vpc_default_config(60, 2)
+  pc_state = verglas_pacing.vpc_init_state()
+  now_ns: U64 = 1000000000
+  i = 0
+  while i < bench_warmup_iters
+    now_ns = now_ns + 16666667
+    dec = verglas_pacing.vpc_step_frame(&pc_state, pc_cfg, now_ns, i & 1)
+    acc = acc + dec.sleep_ns.to_f64 + dec.allow_submit.to_f64
+    i += 1
+  end
+  t0 = tm.monotonic_ns()
+  i = 0
+  while i < bench_timed_iters
+    now_ns = now_ns + 16666667
+    dec = verglas_pacing.vpc_step_frame(&pc_state, pc_cfg, now_ns, i & 1)
+    acc = acc + dec.sleep_ns.to_f64 + dec.allow_submit.to_f64
+    i += 1
+  end
+  t1 = tm.monotonic_ns()
+  emit_module_row(json_mode, &first_row, "verglas_pacing", "vpc_step_frame", bench_warmup_iters, bench_timed_iters, t1 - t0)
+
+  i = 0
+  while i < bench_warmup_iters
+    ce: F32 = 0.8 + (i & 15).to_f32 * 0.1
+    chk = verglas_pacing.vpc_check_exposure_reset(1.0, ce, 2.5, 0.0001)
+    acc = acc + chk.log2_delta_ev.to_f64
+    i += 1
+  end
+  t0 = tm.monotonic_ns()
+  i = 0
+  while i < bench_timed_iters
+    ce: F32 = 0.8 + (i & 15).to_f32 * 0.1
+    chk = verglas_pacing.vpc_check_exposure_reset(1.0, ce, 2.5, 0.0001)
+    acc = acc + chk.log2_delta_ev.to_f64
+    i += 1
+  end
+  t1 = tm.monotonic_ns()
+  emit_module_row(json_mode, &first_row, "verglas_pacing", "vpc_check_exposure_reset", bench_warmup_iters, bench_timed_iters, t1 - t0)
+
+  # 6. verglas_framegen_bridge: vfg_step, vfg_build_luma_pyramid_pushes
+  fg_cfg = verglas_framegen_bridge.vfg_default_config(1)
+  fg_ctx = verglas_framegen_bridge.VfgContext.zero()
+  verglas_framegen_bridge.vfg_init(&fg_ctx, &fg_cfg)
+  fg_inp = verglas_framegen_bridge.VfgFrameInput {
+    timestamp_ms: 0.0,
+    real_dt_ms: 16.666667,
+    output_width: 2560,
+    output_height: 1440,
+    avg_luma: 0.42,
+    motion_energy: 0.08,
+    flow_confidence: 0.88,
+    cam_pos_x: 0.0,
+    cam_pos_y: 1.7,
+    cam_pos_z: 0.0,
+    cam_fwd_x: 0.0,
+    cam_fwd_y: 0.0,
+    cam_fwd_z: -1.0,
+    menu_open: 0,
+    explicit_reset: 0
+  }
+  i = 0
+  while i < bench_warmup_iters
+    fg_inp.timestamp_ms = fg_inp.timestamp_ms + 16.666667
+    fg_inp.cam_pos_x = fg_inp.cam_pos_x + 0.05
+    plan = verglas_framegen_bridge.vfg_step(&fg_ctx, &fg_inp)
+    acc = acc + plan.effective_fps.to_f64 + plan.emit_interpolated.to_f64
+    i += 1
+  end
+  t0 = tm.monotonic_ns()
+  i = 0
+  while i < bench_heavy_iters
+    fg_inp.timestamp_ms = fg_inp.timestamp_ms + 16.666667
+    fg_inp.cam_pos_x = fg_inp.cam_pos_x + 0.05
+    plan = verglas_framegen_bridge.vfg_step(&fg_ctx, &fg_inp)
+    acc = acc + plan.effective_fps.to_f64 + plan.emit_interpolated.to_f64
+    i += 1
+  end
+  t1 = tm.monotonic_ns()
+  emit_module_row(json_mode, &first_row, "verglas_framegen_bridge", "vfg_step", bench_warmup_iters, bench_heavy_iters, t1 - t0)
+
+  lp_pushes = StaticArray[verglas_framegen_bridge.VfgLumaPrepPush, 16].zero()
+  lp_dispatches = StaticArray[verglas_framegen_bridge.VfgDispatch, 16].zero()
+  i = 0
+  while i < bench_warmup_iters
+    lvls = verglas_framegen_bridge.vfg_build_luma_pyramid_pushes(
+      2560, 1440, 1.0, 1.0, 0.0, &lp_pushes[0], &lp_dispatches[0], 16
+    )
+    acc = acc + lvls.to_f64 + lp_dispatches[0].x.to_f64
+    i += 1
+  end
+  t0 = tm.monotonic_ns()
+  i = 0
+  while i < bench_heavy_iters
+    lvls = verglas_framegen_bridge.vfg_build_luma_pyramid_pushes(
+      2560, 1440, 1.0, 1.0, 0.0, &lp_pushes[0], &lp_dispatches[0], 16
+    )
+    acc = acc + lvls.to_f64 + lp_dispatches[0].x.to_f64
+    i += 1
+  end
+  t1 = tm.monotonic_ns()
+  emit_module_row(json_mode, &first_row, "verglas_framegen_bridge", "vfg_build_luma_pyramid_pushes", bench_warmup_iters, bench_heavy_iters, t1 - t0)
+
+  if json_mode
+    c_printf("\n  ]")
+  end
+  sink[0] = sink[0] + acc
+end
+
+@[nogc]
 def main() -> I32
-  c_printf("verglas CPU throughput benchmark (H, -O3)\n")
-  report_platform()
-  c_printf("warmup=%u timed_fast=%u timed_clamp=%u\n", bench_warmup_iters, bench_timed_iters, bench_clamp_iters)
+  json_mode: Bool = false
+  argc: I32 = hl_argc()
+  ai: I32 = 1
+  while ai < argc
+    arg = hl_argv(ai)
+    if cstr_eq(arg, "--json")
+      json_mode = true
+    elsif cstr_eq(arg, "--help") or cstr_eq(arg, "-h")
+      c_printf("usage: verglas_bench [--json]\n")
+      return 0
+    end
+    ai += 1
+  end
+
+  if json_mode
+    c_printf("{\n")
+    c_printf("  \"tool\": \"verglas_bench\",\n")
+    c_printf("  \"language\": \"H\",\n")
+    c_printf("  \"os\": \"%s\",\n", hl_os_name())
+    c_printf("  \"arch\": \"%s\",\n", hl_arch_name())
+    c_printf("  \"opt_level\": \"-O3 --no-gc\",\n")
+    c_printf("  \"warmup_iters\": %u,\n", bench_warmup_iters)
+    c_printf("  \"timed_fast_iters\": %u,\n", bench_timed_iters)
+    c_printf("  \"timed_heavy_iters\": %u,\n", bench_heavy_iters)
+    c_printf("  \"presets\": [\n")
+  else
+    c_printf("verglas CPU throughput benchmark (H, -O3 --no-gc)\n")
+    c_printf("platform: %s %s\n", hl_os_name(), hl_arch_name())
+    c_printf("warmup=%u timed_fast=%u timed_heavy=%u\n", bench_warmup_iters, bench_timed_iters, bench_heavy_iters)
+  end
+
   sink: F64 = 0.0
-  bench_preset("1080p", 1920, 1080, &sink)
-  bench_preset("1440p", 2560, 1440, &sink)
-  bench_preset("4K", 3840, 2160, &sink)
-  c_printf("\nchecksum: %.4f\n", sink)
+  first_preset: Bool = true
+  bench_preset(json_mode, &first_preset, "1080p", 1920, 1080, &sink)
+  bench_preset(json_mode, &first_preset, "1440p", 2560, 1440, &sink)
+  bench_preset(json_mode, &first_preset, "4K", 3840, 2160, &sink)
+
+  if json_mode
+    c_printf("\n  ],\n")
+  end
+
+  bench_modules(json_mode, &sink)
+
+  if json_mode
+    c_printf(",\n  \"checksum\": %.4f\n}\n", sink)
+  else
+    c_printf("\nchecksum: %.4f\n", sink)
+  end
   0
 end

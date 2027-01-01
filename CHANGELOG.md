@@ -4,6 +4,24 @@ All notable changes to `verglas` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Freestanding HDR color module (`src/verglas_color.hln`, `tests/verglas_color_test.hln`):** Added pure-H `@[nogc]` freestanding IEC 61966-2-1 sRGB EOTF/OETF, ITU-R BT.709 <-> BT.2020 conversions, SMPTE ST 2084 PQ EOTF/OETF (`[0, 10000]` nits, `< 1e-4` round-trip error), and Reinhard (2002) tone mapping with `NaN`/`Inf`/negative guards and zero undefined symbols (#19).
+- **Bounds-checked BVH CPU tracer & unaligned stride support (`src/verglas_pt.v`, `src/verglas_pt_test.v`, `include/verglas.h`, `bindings/v/verglas/`):** Added `verglas_pt_trace_tlas_cpu_ex` validating `blas_node_cnt`/`blas_tri_cnt` bounds and honoring `vpt_inst_flag_double_sided` backface culling while preserving `verglas_pt_trace_tlas_cpu` ABI unchanged, and added byte-wise vertex reads in `verglas_pt_build_blas` for non-4-byte-aligned strides/pointers (#25).
+- **Automated `verglas_guest_policy.hvgm` boundary execution tests (`tools/verglas_guest_policy.hlv`, `tests/verglas_guest_policy_test.hln`, `Makefile`):** Parameterized `main` via HVGM registers, documented and enforced `bounces == 0` strictly for `PtMode.off` (`probes == 0`), and added 524 boundary execution assertions running under `make test` and CI (#24).
+- **Shared scalar CBIR builders & expanded JSON benchmarks (`src/verglas_cbir_scalar.hln`, `tools/verglas_gen_shaders.hln`, `tests/corbel/verglas_corbel_test.hln`, `tools/verglas_bench.hln`, `.github/workflows/ci.yml`):** Factored all 14 scalar CBIR builders into `src/verglas_cbir_scalar.hln`, added `--json` output and benchmarks covering `verglas_drs`, `verglas_cut_detect`, `verglas_masks`, `verglas_optflow`, `verglas_pacing`, and `verglas_framegen_bridge` in `tools/verglas_bench.hln`, and compile-checked `make bench` in CI (#16, #22).
+- **Complete C99 ABI & V binding coverage (`include/verglas.h`, `scripts/verglas.map`, `tests/c99_abi_test.c`, `bindings/v/verglas/`):** Added `VERGLAS_STATIC_ASSERT` size and `offsetof` checks for all 27 structs in `include/verglas.h`, documented C99 vs H-only module boundaries, declared `vdn_*` denoiser exports, added linker version script `scripts/verglas.map` hiding internal V symbols in `libverglas.so`, expanded `make check-c` to run `tests/c99_abi_test.c`, and completed idiomatic V wrappers and `sizeof`/round-trip tests across the entire C ABI (#21, #23).
+
+### Changed
+- **2D CBIR reversed-Z, temporal masks, and disocclusion weighting (`src/verglas_cbir_2d.hln`, `tests/corbel/verglas_hdr_pipeline_test.hln`):** Added `build_depth_dilate_2d_ex(..., reversed_z)` (`NaN -> 0.0` for reversed-Z, `1.0` for standard-Z), wired `transp`, `thin_lock`, and dilated depth/edge channels into `build_temporal_2d`, and added depth-based disocclusion weighting in `build_framegen_2d` (#20).
+- **Ported `verglas_denoise` to freestanding V (`src/verglas_denoise.v`, `src/verglas_denoise_test.v`)** and updated `LICENSE` copyright year to `2027`.
+
+### Fixed
+- **Strict zero-libc freestanding `verglas.o` (`src/verglas_pt.v`, `Makefile`):** Eliminated unconditional stack aggregate zero-init and `memset`/`__stack_chk_fail` imports across `verglas_pt.o`, `verglas_denoise.o`, and `verglas.o`, and tightened `make check-freestanding` to assert zero undefined symbols (#9).
+- **BVH depth cap & stack saturation (`src/verglas_pt.v`, `src/verglas_pt_test.v`):** Added explicit `depth u8` tracking in `VptBuildJob` (capping at depth `126`) and preserved the nearer BVH child when traversal stacks saturate (#12).
+- **Portable shader generator (`tools/verglas_gen_shaders.hln`, `scripts/build_shaders.sh`):** Replaced Linux-only open flags (`577`), `/proc/self/cmdline`, and 256-byte path truncation with H's portable `std/env`, `std/fs`, and `std/path` (#8).
+- **`verglas-cli` verification & CLI hardening (`tools/verglas_cli.v`, `tools/verglas_cli_test.v`):** Added full Corbel IR v1 bytecode, slot/constant bounds, `NaN`/`Inf`, file-size cap, and BLAKE3-256 seal verification in `inspect-cbir` (#10), fixed `build-shaders` pipe drain deadlock, resolved `scripts/build_shaders.sh` relative to the executable, and added strict `-h`/`--help` and unknown-flag/extra-arg validation (#11).
+- **Jitter phase count overflow (`src/verglas.hln`):** Clamped `raw >= vg_max_jitter_phases` before converting `F64` to `I64` in `verglas_jitter_phase_count` so extreme `(1, UINT32_MAX)` ratios return `128` cleanly.
+
 ## [0.0.1] - 2026-12-31
 
 ### Added

@@ -19,6 +19,6 @@ if [ ! -d "${CORBEL_DIR}/src" ]; then
 fi
 
 mkdir -p "${REPO_ROOT}/build" "${OUT_DIR}"
-"${HLC}" --backend c --no-gc -O2 -I "${REPO_ROOT}/src" -I "${CORBEL_DIR}/src" \
+"${HLC}" --backend c -O2 -I "${REPO_ROOT}/src" -I "${CORBEL_DIR}/src" \
   "${REPO_ROOT}/tools/verglas_gen_shaders.hln" -o "${GEN_BIN}"
 "${GEN_BIN}" "${OUT_DIR}"

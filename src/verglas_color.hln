@@ -1,0 +1,560 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# verglas_color: freestanding pure-H @[nogc] HDR color-space and transfer-function
+# primitives with zero libm or heap dependencies:
+# - IEC 61966-2-1 sRGB EOTF / OETF
+# - ITU-R BT.709 <-> ITU-R BT.2020 3x3 linear primary conversion (D65)
+# - SMPTE ST 2084 Perceptual Quantizer (PQ) EOTF / OETF across [0, 10000] nits
+# - Reinhard (2002) scalar, extended white-point, and luminance-preserving RGB
+#   mapping and inverse
+
+priv const vcolor_pq_max_nits_val: F64 = 10000.0
+priv const vcolor_hdr_max_val: F64 = 65504.0
+
+# IEEE-754 F64 constants for freestanding ln/exp/pow/sqrt
+priv const vcolor_ln2_hi: F64 = 0.69314718036912381649
+priv const vcolor_ln2_lo: F64 = 0.00000000019082149292705877
+priv const vcolor_ln2: F64 = 0.69314718055994530942
+priv const vcolor_inv_ln2: F64 = 1.44269504088896340736
+priv const vcolor_sqrt2: F64 = 1.41421356237309504880
+priv const vcolor_two_pow_54: F64 = 18014398509481984.0
+
+# SMPTE ST 2084 PQ exact rational constants
+priv const vcolor_pq_m1: F64 = 0.1593017578125          # 2610 / 16384
+priv const vcolor_pq_m2: F64 = 78.84375                 # 2523 / 4096 * 128
+priv const vcolor_pq_inv_m1: F64 = 6.277394636015326    # 16384 / 2610
+priv const vcolor_pq_inv_m2: F64 = 0.012683313515655966 # 4096 / (2523 * 128)
+priv const vcolor_pq_c1: F64 = 0.8359375                # 3424 / 4096
+priv const vcolor_pq_c2: F64 = 18.8515625               # 2413 / 4096 * 32
+priv const vcolor_pq_c3: F64 = 18.6875                  # 2392 / 4096 * 32
+
+# ITU-R BT.709 <-> BT.2020 D65 primary conversion matrices (exact to F64)
+priv const vcolor_m709_2020_00: F64 = 0.627403895934699
+priv const vcolor_m709_2020_01: F64 = 0.329283038377884
+priv const vcolor_m709_2020_02: F64 = 0.043313065687417
+priv const vcolor_m709_2020_10: F64 = 0.069097289358232
+priv const vcolor_m709_2020_11: F64 = 0.919540395075459
+priv const vcolor_m709_2020_12: F64 = 0.011362315566309
+priv const vcolor_m709_2020_20: F64 = 0.016391438875150
+priv const vcolor_m709_2020_21: F64 = 0.088013307877226
+priv const vcolor_m709_2020_22: F64 = 0.895595253247624
+
+priv const vcolor_m2020_709_00: F64 = 1.660491002108435
+priv const vcolor_m2020_709_01: F64 = -0.587641138788550
+priv const vcolor_m2020_709_02: F64 = -0.072849863319885
+priv const vcolor_m2020_709_10: F64 = -0.124550474521591
+priv const vcolor_m2020_709_11: F64 = 1.132899897125960
+priv const vcolor_m2020_709_12: F64 = -0.008349422604369
+priv const vcolor_m2020_709_20: F64 = -0.018150763354905
+priv const vcolor_m2020_709_21: F64 = -0.100578898008007
+priv const vcolor_m2020_709_22: F64 = 1.118729661362913
+
+# ITU-R BT.709 and BT.2020 D65 luminance weights
+priv const vcolor_luma709_r: F64 = 0.21263900587151024
+priv const vcolor_luma709_g: F64 = 0.715168678767756
+priv const vcolor_luma709_b: F64 = 0.07219231536073371
+
+priv const vcolor_luma2020_r: F64 = 0.262700212011267
+priv const vcolor_luma2020_g: F64 = 0.6779980715188709
+priv const vcolor_luma2020_b: F64 = 0.05930171646986195
+
+@[repr(C)]
+struct VerglasColorRgb
+  r: F32
+  g: F32
+  b: F32
+end
+
+static_assert(sizeof[VerglasColorRgb]() == 12, "VerglasColorRgb must be 12 bytes")
+
+@[nogc]
+def vcolor_pq_max_nits() -> F32
+  vcolor_pq_max_nits_val.to_f32
+end
+
+@[nogc]
+def vcolor_hdr_max() -> F32
+  vcolor_hdr_max_val.to_f32
+end
+
+# ── Freestanding IEEE-754 Guards & Transcendental Math ────────────────────────
+
+@[nogc]
+def vcolor_f32_is_finite(x: F32) -> Bool
+  bits = bitcast[U32](x)
+  (bits & 0x7F800000) != 0x7F800000
+end
+
+@[nogc]
+def vcolor_f64_is_finite(x: F64) -> Bool
+  bits = bitcast[U64](x)
+  (bits & 0x7FF0000000000000) != 0x7FF0000000000000
+end
+
+@[nogc]
+priv def vcolor_sanitize_unit_f64(x: F64) -> F64
+  if !vcolor_f64_is_finite(x)
+    if x > 0.0 return 1.0 end
+    return 0.0
+  end
+  if x <= 0.0 return 0.0 end
+  if x >= 1.0 return 1.0 end
+  x
+end
+
+@[nogc]
+priv def vcolor_sanitize_nonneg_f64(x: F64, hi: F64) -> F64
+  if !vcolor_f64_is_finite(x)
+    if x > 0.0 return hi end
+    return 0.0
+  end
+  if x <= 0.0 return 0.0 end
+  if x >= hi return hi end
+  x
+end
+
+@[nogc]
+priv def vcolor_sanitize_signed_f64(x: F64, hi: F64) -> F64
+  if !vcolor_f64_is_finite(x)
+    if x > 0.0 return hi end
+    if x < 0.0 return -hi end
+    return 0.0
+  end
+  if x > hi return hi end
+  if x < -hi return -hi end
+  x
+end
+
+@[nogc]
+priv def vcolor_pow2_normal_f64(exp: I64) -> F64
+  biased: U64 = (exp + 1023).to_u64
+  bitcast[F64](biased << 52)
+end
+
+@[nogc]
+def vcolor_sqrt_f64(x: F64) -> F64
+  if !vcolor_f64_is_finite(x)
+    if x > 0.0 return vcolor_hdr_max_val end
+    return 0.0
+  end
+  if x <= 0.0 return 0.0 end
+  val = x
+  exp_bias: I64 = 0
+  bits = bitcast[U64](val)
+  raw_exp: U64 = (bits >> 52) & 0x7FF
+  if raw_exp == 0
+    val = val * vcolor_two_pow_54
+    exp_bias = -54
+    bits = bitcast[U64](val)
+    raw_exp = (bits >> 52) & 0x7FF
+  end
+  e: I64 = (raw_exp.to_i64 - 1023) + exp_bias
+  mant_bits: U64 = (bits & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000
+  m: F64 = bitcast[F64](mant_bits)
+  if (e & 1) != 0
+    m = m * 2.0
+    e = e - 1
+  end
+  g: F64 = 0.5 * m + 0.5
+  i: I32 = 0
+  while i < 6
+    g = 0.5 * (g + m / g)
+    i += 1
+  end
+  g * vcolor_pow2_normal_f64(e / 2)
+end
+
+# Natural logarithm for positive finite F64 (returns 0.0 on non-finite or <= 0).
+@[nogc]
+def vcolor_ln_f64(x: F64) -> F64
+  if !vcolor_f64_is_finite(x) || x <= 0.0
+    return 0.0
+  end
+  val = x
+  exp_bias: I64 = 0
+  bits = bitcast[U64](val)
+  raw_exp: U64 = (bits >> 52) & 0x7FF
+  if raw_exp == 0
+    val = val * vcolor_two_pow_54
+    exp_bias = -54
+    bits = bitcast[U64](val)
+    raw_exp = (bits >> 52) & 0x7FF
+  end
+  k: I64 = (raw_exp.to_i64 - 1023) + exp_bias
+  mant_bits: U64 = (bits & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000
+  m: F64 = bitcast[F64](mant_bits)
+  if m > vcolor_sqrt2
+    m = m * 0.5
+    k += 1
+  end
+  # Range-reduced artanh series: |t| <= 0.171573, 9 odd terms achieve < 3e-16 error.
+  t = (m - 1.0) / (m + 1.0)
+  t2 = t * t
+  poly = 1.0 / 17.0
+  poly = (1.0 / 15.0) + t2 * poly
+  poly = (1.0 / 13.0) + t2 * poly
+  poly = (1.0 / 11.0) + t2 * poly
+  poly = (1.0 / 9.0) + t2 * poly
+  poly = (1.0 / 7.0) + t2 * poly
+  poly = (1.0 / 5.0) + t2 * poly
+  poly = (1.0 / 3.0) + t2 * poly
+  poly = 1.0 + t2 * poly
+  k.to_f64 * vcolor_ln2 + 2.0 * t * poly
+end
+
+# Exponential for finite F64 (clamps overflow cleanly; NaN/-Inf -> 0.0).
+@[nogc]
+def vcolor_exp_f64(x: F64) -> F64
+  max_exp = bitcast[F64](0x7FE0000000000000.to_u64)
+  if !vcolor_f64_is_finite(x)
+    if x > 0.0 return max_exp end
+    return 0.0
+  end
+  if x <= -708.0
+    return 0.0
+  end
+  if x >= 709.0
+    return max_exp
+  end
+  scaled = x * vcolor_inv_ln2
+  k: I64 = 0
+  if scaled >= 0.0
+    k = (scaled + 0.5).to_i64
+  else
+    k = (scaled - 0.5).to_i64
+  end
+  kf = k.to_f64
+  r = (x - kf * vcolor_ln2_hi) - kf * vcolor_ln2_lo
+  # Degree-12 Horner polynomial over |r| <= ln(2)/2 (< 2e-16 relative error).
+  p = 1.0 / 479001600.0
+  p = (1.0 / 39916800.0) + r * p
+  p = (1.0 / 3628800.0) + r * p
+  p = (1.0 / 362880.0) + r * p
+  p = (1.0 / 40320.0) + r * p
+  p = (1.0 / 5040.0) + r * p
+  p = (1.0 / 720.0) + r * p
+  p = (1.0 / 120.0) + r * p
+  p = (1.0 / 24.0) + r * p
+  p = (1.0 / 6.0) + r * p
+  p = 0.5 + r * p
+  p = 1.0 + r * p
+  p = 1.0 + r * p
+  p * vcolor_pow2_normal_f64(k)
+end
+
+# Non-negative real power base^exp (returns 0.0 on NaN, +-Inf, or negative base).
+@[nogc]
+def vcolor_pow_f64(base: F64, exp: F64) -> F64
+  if !vcolor_f64_is_finite(base) || !vcolor_f64_is_finite(exp)
+    return 0.0
+  end
+  if exp == 0.0 return 1.0 end
+  if base <= 0.0 return 0.0 end
+  if base == 1.0 return 1.0 end
+  vcolor_exp_f64(exp * vcolor_ln_f64(base))
+end
+
+@[nogc]
+def vcolor_pow_f32(base: F32, exp: F32) -> F32
+  if !vcolor_f32_is_finite(base) || !vcolor_f32_is_finite(exp)
+    return 0.0.to_f32
+  end
+  vcolor_pow_f64(base.to_f64, exp.to_f64).to_f32
+end
+
+# ── IEC 61966-2-1 sRGB EOTF / OETF ────────────────────────────────────────────
+
+# sRGB EOTF: display-encoded sRGB [0, 1] -> linear light [0, 1].
+@[nogc]
+def vcolor_srgb_eotf_f64(s: F64) -> F64
+  v = vcolor_sanitize_unit_f64(s)
+  if v <= 0.04045
+    return v / 12.92
+  end
+  vcolor_sanitize_unit_f64(vcolor_pow_f64((v + 0.055) / 1.055, 2.4))
+end
+
+# sRGB OETF: linear light [0, 1] -> display-encoded sRGB [0, 1].
+@[nogc]
+def vcolor_srgb_oetf_f64(l: F64) -> F64
+  v = vcolor_sanitize_unit_f64(l)
+  if v <= 0.0031308
+    return v * 12.92
+  end
+  vcolor_sanitize_unit_f64(1.055 * vcolor_pow_f64(v, 1.0 / 2.4) - 0.055)
+end
+
+@[nogc]
+def vcolor_srgb_eotf(s: F32) -> F32
+  vcolor_srgb_eotf_f64(s.to_f64).to_f32
+end
+
+@[nogc]
+def vcolor_srgb_oetf(l: F32) -> F32
+  vcolor_srgb_oetf_f64(l.to_f64).to_f32
+end
+
+@[nogc]
+def vcolor_srgb_eotf_rgb(c: VerglasColorRgb) -> VerglasColorRgb
+  VerglasColorRgb {
+    r: vcolor_srgb_eotf(c.r),
+    g: vcolor_srgb_eotf(c.g),
+    b: vcolor_srgb_eotf(c.b)
+  }
+end
+
+@[nogc]
+def vcolor_srgb_oetf_rgb(c: VerglasColorRgb) -> VerglasColorRgb
+  VerglasColorRgb {
+    r: vcolor_srgb_oetf(c.r),
+    g: vcolor_srgb_oetf(c.g),
+    b: vcolor_srgb_oetf(c.b)
+  }
+end
+
+# ── ITU-R BT.709 <-> ITU-R BT.2020 Linear Conversion (D65) ────────────────────
+
+@[nogc]
+def vcolor_luma_rec709(c: VerglasColorRgb) -> F32
+  r = vcolor_sanitize_nonneg_f64(c.r.to_f64, vcolor_hdr_max_val)
+  g = vcolor_sanitize_nonneg_f64(c.g.to_f64, vcolor_hdr_max_val)
+  b = vcolor_sanitize_nonneg_f64(c.b.to_f64, vcolor_hdr_max_val)
+  (r * vcolor_luma709_r + g * vcolor_luma709_g + b * vcolor_luma709_b).to_f32
+end
+
+@[nogc]
+def vcolor_luma_rec2020(c: VerglasColorRgb) -> F32
+  r = vcolor_sanitize_nonneg_f64(c.r.to_f64, vcolor_hdr_max_val)
+  g = vcolor_sanitize_nonneg_f64(c.g.to_f64, vcolor_hdr_max_val)
+  b = vcolor_sanitize_nonneg_f64(c.b.to_f64, vcolor_hdr_max_val)
+  (r * vcolor_luma2020_r + g * vcolor_luma2020_g + b * vcolor_luma2020_b).to_f32
+end
+
+# Linear Rec. 709 -> Linear Rec. 2020 (non-negative clamped to [0, 65504]).
+@[nogc]
+def vcolor_rec709_to_rec2020(c: VerglasColorRgb) -> VerglasColorRgb
+  r = vcolor_sanitize_nonneg_f64(c.r.to_f64, vcolor_hdr_max_val)
+  g = vcolor_sanitize_nonneg_f64(c.g.to_f64, vcolor_hdr_max_val)
+  b = vcolor_sanitize_nonneg_f64(c.b.to_f64, vcolor_hdr_max_val)
+  out_r = vcolor_m709_2020_00 * r + vcolor_m709_2020_01 * g + vcolor_m709_2020_02 * b
+  out_g = vcolor_m709_2020_10 * r + vcolor_m709_2020_11 * g + vcolor_m709_2020_12 * b
+  out_b = vcolor_m709_2020_20 * r + vcolor_m709_2020_21 * g + vcolor_m709_2020_22 * b
+  VerglasColorRgb {
+    r: vcolor_sanitize_nonneg_f64(out_r, vcolor_hdr_max_val).to_f32,
+    g: vcolor_sanitize_nonneg_f64(out_g, vcolor_hdr_max_val).to_f32,
+    b: vcolor_sanitize_nonneg_f64(out_b, vcolor_hdr_max_val).to_f32
+  }
+end
+
+# Linear Rec. 2020 -> Linear Rec. 709 (clamps out-of-gamut negatives to 0.0).
+@[nogc]
+def vcolor_rec2020_to_rec709(c: VerglasColorRgb) -> VerglasColorRgb
+  r = vcolor_sanitize_nonneg_f64(c.r.to_f64, vcolor_hdr_max_val)
+  g = vcolor_sanitize_nonneg_f64(c.g.to_f64, vcolor_hdr_max_val)
+  b = vcolor_sanitize_nonneg_f64(c.b.to_f64, vcolor_hdr_max_val)
+  out_r = vcolor_m2020_709_00 * r + vcolor_m2020_709_01 * g + vcolor_m2020_709_02 * b
+  out_g = vcolor_m2020_709_10 * r + vcolor_m2020_709_11 * g + vcolor_m2020_709_12 * b
+  out_b = vcolor_m2020_709_20 * r + vcolor_m2020_709_21 * g + vcolor_m2020_709_22 * b
+  VerglasColorRgb {
+    r: vcolor_sanitize_nonneg_f64(out_r, vcolor_hdr_max_val).to_f32,
+    g: vcolor_sanitize_nonneg_f64(out_g, vcolor_hdr_max_val).to_f32,
+    b: vcolor_sanitize_nonneg_f64(out_b, vcolor_hdr_max_val).to_f32
+  }
+end
+
+# Linear Rec. 2020 -> Linear Rec. 709 preserving signed out-of-gamut excursions
+# (inputs sanitized to [0, 65504]; outputs finite in [-65504, 65504]).
+@[nogc]
+def vcolor_rec2020_to_rec709_unclamped(c: VerglasColorRgb) -> VerglasColorRgb
+  r = vcolor_sanitize_nonneg_f64(c.r.to_f64, vcolor_hdr_max_val)
+  g = vcolor_sanitize_nonneg_f64(c.g.to_f64, vcolor_hdr_max_val)
+  b = vcolor_sanitize_nonneg_f64(c.b.to_f64, vcolor_hdr_max_val)
+  out_r = vcolor_m2020_709_00 * r + vcolor_m2020_709_01 * g + vcolor_m2020_709_02 * b
+  out_g = vcolor_m2020_709_10 * r + vcolor_m2020_709_11 * g + vcolor_m2020_709_12 * b
+  out_b = vcolor_m2020_709_20 * r + vcolor_m2020_709_21 * g + vcolor_m2020_709_22 * b
+  VerglasColorRgb {
+    r: vcolor_sanitize_signed_f64(out_r, vcolor_hdr_max_val).to_f32,
+    g: vcolor_sanitize_signed_f64(out_g, vcolor_hdr_max_val).to_f32,
+    b: vcolor_sanitize_signed_f64(out_b, vcolor_hdr_max_val).to_f32
+  }
+end
+
+# ── SMPTE ST 2084 PQ EOTF / OETF ([0, 10000] nits) ────────────────────────────
+
+# PQ OETF: linear luminance in [0, 10000] nits -> PQ signal in [0, 1].
+@[nogc]
+def vcolor_pq_oetf_f64(nits: F64) -> F64
+  l = vcolor_sanitize_nonneg_f64(nits, vcolor_pq_max_nits_val)
+  if l <= 0.0 return 0.0 end
+  y = l / vcolor_pq_max_nits_val
+  if y >= 1.0 return 1.0 end
+  ym1 = vcolor_pow_f64(y, vcolor_pq_m1)
+  num = vcolor_pq_c1 + vcolor_pq_c2 * ym1
+  den = 1.0 + vcolor_pq_c3 * ym1
+  vcolor_sanitize_unit_f64(vcolor_pow_f64(num / den, vcolor_pq_m2))
+end
+
+# PQ EOTF: PQ signal in [0, 1] -> linear luminance in [0, 10000] nits.
+@[nogc]
+def vcolor_pq_eotf_f64(pq: F64) -> F64
+  n = vcolor_sanitize_unit_f64(pq)
+  if n <= 0.0 return 0.0 end
+  if n >= 1.0 return vcolor_pq_max_nits_val end
+  np = vcolor_pow_f64(n, vcolor_pq_inv_m2)
+  num = np - vcolor_pq_c1
+  if num <= 0.0 return 0.0 end
+  den = vcolor_pq_c2 - vcolor_pq_c3 * np
+  if den <= 0.000000000001 return vcolor_pq_max_nits_val end
+  vcolor_sanitize_nonneg_f64(vcolor_pq_max_nits_val * vcolor_pow_f64(num / den, vcolor_pq_inv_m1), vcolor_pq_max_nits_val)
+end
+
+@[nogc]
+def vcolor_pq_oetf(nits: F32) -> F32
+  vcolor_pq_oetf_f64(nits.to_f64).to_f32
+end
+
+@[nogc]
+def vcolor_pq_eotf(pq: F32) -> F32
+  vcolor_pq_eotf_f64(pq.to_f64).to_f32
+end
+
+# Normalized PQ helpers: [0, 1] where 1.0 represents 10000 nits.
+@[nogc]
+def vcolor_pq_oetf_norm(norm: F32) -> F32
+  v = vcolor_sanitize_unit_f64(norm.to_f64)
+  vcolor_pq_oetf_f64(v * vcolor_pq_max_nits_val).to_f32
+end
+
+@[nogc]
+def vcolor_pq_eotf_norm(pq: F32) -> F32
+  (vcolor_pq_eotf_f64(pq.to_f64) / vcolor_pq_max_nits_val).to_f32
+end
+
+@[nogc]
+def vcolor_pq_oetf_rgb(nits: VerglasColorRgb) -> VerglasColorRgb
+  VerglasColorRgb {
+    r: vcolor_pq_oetf(nits.r),
+    g: vcolor_pq_oetf(nits.g),
+    b: vcolor_pq_oetf(nits.b)
+  }
+end
+
+@[nogc]
+def vcolor_pq_eotf_rgb(pq: VerglasColorRgb) -> VerglasColorRgb
+  VerglasColorRgb {
+    r: vcolor_pq_eotf(pq.r),
+    g: vcolor_pq_eotf(pq.g),
+    b: vcolor_pq_eotf(pq.b)
+  }
+end
+
+# ── Reinhard (2002) Luminance Mapping & Inverse ───────────────────────────────
+
+# Standard Reinhard (2002) luminance compression: L / (1 + L).
+@[nogc]
+def vcolor_reinhard_map_f64(luma: F64) -> F64
+  if !vcolor_f64_is_finite(luma)
+    if luma > 0.0 return 1.0 end
+    return 0.0
+  end
+  if luma <= 0.0 return 0.0 end
+  l = luma
+  if l > vcolor_hdr_max_val l = vcolor_hdr_max_val end
+  vcolor_sanitize_unit_f64(l / (1.0 + l))
+end
+
+# Standard Reinhard (2002) inverse: y / (1 - y), clamped cleanly to [0, 65504].
+@[nogc]
+def vcolor_reinhard_inv_f64(mapped: F64) -> F64
+  y = vcolor_sanitize_unit_f64(mapped)
+  if y <= 0.0 return 0.0 end
+  max_y = vcolor_hdr_max_val / (1.0 + vcolor_hdr_max_val)
+  if y >= max_y return vcolor_hdr_max_val end
+  vcolor_sanitize_nonneg_f64(y / (1.0 - y), vcolor_hdr_max_val)
+end
+
+@[nogc]
+def vcolor_reinhard_map(luma: F32) -> F32
+  vcolor_reinhard_map_f64(luma.to_f64).to_f32
+end
+
+@[nogc]
+def vcolor_reinhard_inv(mapped: F32) -> F32
+  vcolor_reinhard_inv_f64(mapped.to_f64).to_f32
+end
+
+# Extended Reinhard (2002) with white point W: L * (1 + L / W^2) / (1 + L).
+@[nogc]
+def vcolor_reinhard_ext_map_f64(luma: F64, white_nits: F64) -> F64
+  w = vcolor_sanitize_nonneg_f64(white_nits, vcolor_hdr_max_val)
+  if w <= 0.000001
+    return vcolor_reinhard_map_f64(luma)
+  end
+  l = vcolor_sanitize_nonneg_f64(luma, w)
+  if l <= 0.0 return 0.0 end
+  if l >= w return 1.0 end
+  inv_w2 = 1.0 / (w * w)
+  vcolor_sanitize_unit_f64((l * (1.0 + l * inv_w2)) / (1.0 + l))
+end
+
+# Exact rationalized inverse of extended Reinhard (2002) with white point W.
+@[nogc]
+def vcolor_reinhard_ext_inv_f64(mapped: F64, white_nits: F64) -> F64
+  w = vcolor_sanitize_nonneg_f64(white_nits, vcolor_hdr_max_val)
+  if w <= 0.000001
+    return vcolor_reinhard_inv_f64(mapped)
+  end
+  y = vcolor_sanitize_unit_f64(mapped)
+  if y <= 0.0 return 0.0 end
+  if y >= 1.0 return w end
+  om = 1.0 - y
+  disc = om * om + (4.0 * y) / (w * w)
+  denom = om + vcolor_sqrt_f64(disc)
+  if denom <= 0.000000000000001 return w end
+  vcolor_sanitize_nonneg_f64((2.0 * y) / denom, w)
+end
+
+@[nogc]
+def vcolor_reinhard_ext_map(luma: F32, white_nits: F32) -> F32
+  vcolor_reinhard_ext_map_f64(luma.to_f64, white_nits.to_f64).to_f32
+end
+
+@[nogc]
+def vcolor_reinhard_ext_inv(mapped: F32, white_nits: F32) -> F32
+  vcolor_reinhard_ext_inv_f64(mapped.to_f64, white_nits.to_f64).to_f32
+end
+
+# Luminance-preserving Reinhard (2002) RGB mapping: c_out = c / (1 + L_709(c)).
+@[nogc]
+def vcolor_reinhard_rgb(c: VerglasColorRgb) -> VerglasColorRgb
+  r = vcolor_sanitize_nonneg_f64(c.r.to_f64, vcolor_hdr_max_val)
+  g = vcolor_sanitize_nonneg_f64(c.g.to_f64, vcolor_hdr_max_val)
+  b = vcolor_sanitize_nonneg_f64(c.b.to_f64, vcolor_hdr_max_val)
+  l = r * vcolor_luma709_r + g * vcolor_luma709_g + b * vcolor_luma709_b
+  scale = 1.0 / (1.0 + l)
+  VerglasColorRgb {
+    r: (r * scale).to_f32,
+    g: (g * scale).to_f32,
+    b: (b * scale).to_f32
+  }
+end
+
+# Exact inverse of luminance-preserving Reinhard (2002) RGB mapping: c / (1 - L').
+@[nogc]
+def vcolor_reinhard_inv_rgb(c: VerglasColorRgb) -> VerglasColorRgb
+  r = vcolor_sanitize_nonneg_f64(c.r.to_f64, vcolor_hdr_max_val)
+  g = vcolor_sanitize_nonneg_f64(c.g.to_f64, vcolor_hdr_max_val)
+  b = vcolor_sanitize_nonneg_f64(c.b.to_f64, vcolor_hdr_max_val)
+  l_mapped = r * vcolor_luma709_r + g * vcolor_luma709_g + b * vcolor_luma709_b
+  max_y = vcolor_hdr_max_val / (1.0 + vcolor_hdr_max_val)
+  if l_mapped >= max_y
+    l_mapped = max_y
+  end
+  inv_scale = 1.0 / (1.0 - l_mapped)
+  VerglasColorRgb {
+    r: vcolor_sanitize_nonneg_f64(r * inv_scale, vcolor_hdr_max_val).to_f32,
+    g: vcolor_sanitize_nonneg_f64(g * inv_scale, vcolor_hdr_max_val).to_f32,
+    b: vcolor_sanitize_nonneg_f64(b * inv_scale, vcolor_hdr_max_val).to_f32
+  }
+end

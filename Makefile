@@ -8,6 +8,7 @@ CC         ?= cc
 LD         ?= ld
 AR         ?= ar
 CORBEL_DIR ?= ../corbel
+HV_HOME    ?= $(shell dirname "$$(dirname "$$(command -v $(HVC))")")/share/hv-lang
 
 BUILD_DIR   := build
 CORE_OBJ    := $(BUILD_DIR)/verglas_core.o
@@ -21,18 +22,21 @@ LIB_A       := $(BUILD_DIR)/libverglas.a
 BENCH_BIN   := $(BUILD_DIR)/verglas_bench
 CLI_BIN     := $(BUILD_DIR)/verglas-cli
 VERIFY_BIN  := $(BUILD_DIR)/verglas-verify
+GUEST_HVGM  := $(BUILD_DIR)/verglas_guest_policy.hvgm
 
-V_PT_CFLAGS := -O2 -fPIC -ffunction-sections -fdata-sections \
+V_PT_CFLAGS := -O2 -fPIC -ffreestanding -fno-builtin -fno-stack-protector \
+	-ffunction-sections -fdata-sections \
 	-D_vcleanup=_verglas_pt_vcleanup \
 	-D_vcleanup_caller=_verglas_pt_vcleanup_caller \
 	-D_vinit_caller=_verglas_pt_vinit_caller
 
-V_DENOISE_CFLAGS := -O2 -fPIC -ffunction-sections -fdata-sections \
+V_DENOISE_CFLAGS := -O2 -fPIC -ffreestanding -fno-builtin -fno-stack-protector \
+	-ffunction-sections -fdata-sections \
 	-D_vcleanup=_verglas_denoise_vcleanup \
 	-D_vcleanup_caller=_verglas_denoise_vcleanup_caller \
 	-D_vinit_caller=_verglas_denoise_vinit_caller
 
-.PHONY: all lib static freestanding core-obj pt-obj denoise-obj shaders bench v-tools hv-verify test test-h test-corbel test-v check-c check-freestanding check-tamper clean
+.PHONY: all lib static freestanding core-obj pt-obj denoise-obj shaders bench v-tools hv-verify test test-h test-guest-policy test-corbel test-v check-c check-freestanding check-tamper clean
 
 all: lib static freestanding shaders v-tools hv-verify
 
@@ -53,8 +57,8 @@ denoise-obj: $(BUILD_DIR)
 freestanding: core-obj pt-obj denoise-obj
 	$(LD) -r $(CORE_OBJ) $(PT_OBJ) $(DENOISE_OBJ) -o $(OBJ_FREE)
 
-lib: core-obj pt-obj denoise-obj
-	$(CC) -shared -Wl,--gc-sections $(CORE_OBJ) $(PT_OBJ) $(DENOISE_OBJ) -o $(LIB_SO)
+lib: core-obj pt-obj denoise-obj scripts/verglas.map
+	$(CC) -shared -Wl,--gc-sections -Wl,--version-script=scripts/verglas.map $(CORE_OBJ) $(PT_OBJ) $(DENOISE_OBJ) -o $(LIB_SO)
 
 static: core-obj pt-obj denoise-obj
 	rm -f $(LIB_A)
@@ -69,18 +73,23 @@ bench: $(BUILD_DIR)
 v-tools: freestanding
 	$(V) -prod tools/verglas_cli.v -o $(CLI_BIN)
 
-hv-verify: $(BUILD_DIR)
+$(GUEST_HVGM): $(BUILD_DIR) tools/verglas_guest_policy.hlv
+	$(HVC) build-guest tools/verglas_guest_policy.hlv -o $(GUEST_HVGM)
+	$(HVC) inspect-guest $(GUEST_HVGM)
+
+hv-verify: $(GUEST_HVGM)
 	$(HVC) check --policy=strict -I $(CORBEL_DIR)/src tools/verglas_verify.hlv
 	$(HVC) build --backend=c11 --policy=strict -I $(CORBEL_DIR)/src tools/verglas_verify.hlv -o $(VERIFY_BIN)
-	$(HVC) build-guest tools/verglas_guest_policy.hlv -o $(BUILD_DIR)/verglas_guest_policy.hvgm
-	$(HVC) inspect-guest $(BUILD_DIR)/verglas_guest_policy.hvgm
 
 check-c: freestanding
-	printf '#include "verglas.h"\nint main(void){return verglas_abi_version()==1 && verglas_pt_probe_count()==20480 ? 0 : 1;}\n' | $(CC) -std=c99 -Wall -Wextra -I include -x c - -x none $(OBJ_FREE) -o $(BUILD_DIR)/c99_abi_check
+	$(CC) -std=c99 -Wall -Wextra -Werror -I include tests/c99_abi_test.c $(OBJ_FREE) -lm -o $(BUILD_DIR)/c99_abi_check
 	./$(BUILD_DIR)/c99_abi_check
 
-test-h:
-	$(HLC) test -I src tests
+test-h: $(GUEST_HVGM)
+	$(HLC) test -I src -I $(HV_HOME) tests
+
+test-guest-policy: $(GUEST_HVGM)
+	$(HLC) test -I $(HV_HOME) tests/verglas_guest_policy_test.hln
 
 test-corbel:
 	$(HLC) test --backend c -I src -I $(CORBEL_DIR)/src tests/corbel/verglas_corbel_test.hln
@@ -88,15 +97,12 @@ test-corbel:
 
 test-v: freestanding
 	$(V) test src/
+	$(V) test tools/
 	$(V) test bindings/v/verglas/
 
-# The H core object is compiled with --freestanding and must not import libc.
-# The V translation unit still emits memset for stack aggregate zero-init
-# (issue #9), and GCC with default stack-protector flags emits
-# __stack_chk_fail, so keep those two symbols on an explicit allowlist: any new
-# libc dependency fails the build.
+# All freestanding objects (H core, V Fast-RT, and V denoiser) must import zero libc symbols.
 check-freestanding: freestanding
-	@undef=$$(nm -u $(OBJ_FREE) | awk '$$1 == "U" { print $$2 }' | grep -vx -e 'memset' -e '__stack_chk_fail' || true); \
+	@undef=$$(nm -u $(OBJ_FREE) | awk '$$1 == "U" { print $$2 }' || true); \
 	if [ -n "$$undef" ]; then \
 	  echo "FAIL: unexpected undefined symbols in $(OBJ_FREE):"; \
 	  echo "$$undef"; \
@@ -108,7 +114,7 @@ check-freestanding: freestanding
 	  echo "$$undef_core"; \
 	  exit 1; \
 	fi
-	@echo "OK   $(OBJ_FREE) imports no libc symbols beyond memset (#9) and __stack_chk_fail"
+	@echo "OK   $(OBJ_FREE) is strictly freestanding (zero undefined symbols)"
 
 # Flip one bit in a generated .cbir shader and require the HV verifier to reject
 # it. The temporary copy is removed even when the run is interrupted.

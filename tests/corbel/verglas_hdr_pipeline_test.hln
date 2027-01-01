@@ -503,3 +503,285 @@ def test_framegen_2d_both_warps_oob_falls_back_to_current() -> Void
   t.assert(sw.f32_abs(out_fg[o_corner + 1] - 0.8) < 0.001, "both OOB falls back to curr G")
   t.assert(sw.f32_abs(out_fg[o_corner + 2] - 0.8) < 0.001, "both OOB falls back to curr B")
 end
+
+def test_depth_dilate_2d_reversed_z_nan_and_foreground_selection() -> Void
+  mod_rz = StaticArray[U8, 16384].zero()
+  b = ir.CorbelIrBuilder.zero()
+  cb2d.build_depth_dilate_2d_ex(&b, true)
+  t.assert(hp_count_insn_op(&b, ir.ir_cmp_lt_u) >= 2, "reversed-Z dilate guards coordinate decrements")
+  l_rz = hp_verify_tamper(&b, mod_rz.as_slice, "depth_dilate_2d_reversed_z")
+
+  depth = StaticArray[F32, 9216].zero()
+  mv = StaticArray[F32, 9216].zero()
+  dil = StaticArray[F32, 9216].zero()
+  nan_v = abi.unpack_f32(0x7FC00000.to_u32)
+
+  # Background depth = 0.1 (far in reversed-Z).
+  y: U32 = 0
+  while y < img_h
+    x: U32 = 0
+    while x < img_w
+      hp_set_px(&depth[0], x, y, 0.1, 0.0, 0.0, 1.0)
+      hp_set_px(&mv[0], x, y, 0.0, 0.0, 0.0, 1.0)
+      x += 1
+    end
+    y += 1
+  end
+
+  # Foreground wire at (20, 20): larger depth (0.9) is nearer in reversed-Z.
+  hp_set_px(&depth[0], 20, 20, 0.9, 0.0, 0.0, 1.0)
+  hp_set_px(&mv[0], 20, 20, 6.0, -2.0, 0.0, 1.0)
+  # Adjacent NaN at (21, 20) must map to far plane 0.0 (not 1.0), so (20, 20) wins.
+  hp_set_px(&depth[0], 21, 20, nan_v, 0.0, 0.0, 1.0)
+  hp_set_px(&mv[0], 21, 20, -9.0, 9.0, 0.0, 1.0)
+
+  # Cross-5 all-NaN neighborhood centered at (35, 35) must resolve to depth 0.0 and edge 0.0.
+  hp_set_px(&depth[0], 35, 35, nan_v, 0.0, 0.0, 1.0)
+  hp_set_px(&depth[0], 35, 34, nan_v, 0.0, 0.0, 1.0)
+  hp_set_px(&depth[0], 35, 36, nan_v, 0.0, 0.0, 1.0)
+  hp_set_px(&depth[0], 34, 35, nan_v, 0.0, 0.0, 1.0)
+  hp_set_px(&depth[0], 36, 35, nan_v, 0.0, 0.0, 1.0)
+
+  env = sw.SwExecEnv.zero()
+  env.hdr_texs[0] = sw.SwHdrImage2D.new(img_w, img_h, &depth[0], img_f32)
+  env.hdr_texs[1] = sw.SwHdrImage2D.new(img_w, img_h, &mv[0], img_f32)
+  env.hdr_texs[2] = sw.SwHdrImage2D.new(img_w, img_h, &dil[0], img_f32)
+  t.assert(sw.dispatch_compute_sw(mod_rz.as_slice.slice(0, l_rz), &env, img_w, img_h, 1) == abi.corbel_ok, "reversed-Z dilate dispatch ok")
+  t.assert(hp_all_finite(&dil[0]), "reversed-Z dilate finite")
+
+  o21 = (20 * img_w.to_usize + 21) * 4
+  t.assert(sw.f32_abs(dil[o21 + 0] - 6.0) < 0.001, "reversed-Z dilated mv_x propagated from nearer 0.9")
+  t.assert(sw.f32_abs(dil[o21 + 1] - (-2.0)) < 0.001, "reversed-Z dilated mv_y propagated from nearer 0.9")
+  t.assert(sw.f32_abs(dil[o21 + 2] - 0.9) < 0.001, "reversed-Z dilated nearest depth == 0.9")
+  t.assert(sw.f32_abs(dil[o21 + 3] - 1.0) < 0.001, "reversed-Z dilated edge flag == 1.0")
+
+  o35 = (35 * img_w.to_usize + 35) * 4
+  t.assert(sw.f32_abs(dil[o35 + 2] - 0.0) < 0.001, "reversed-Z NaN sanitizes to 0.0 far plane")
+  t.assert(sw.f32_abs(dil[o35 + 3] - 0.0) < 0.001, "reversed-Z uniform NaN patch edge flag == 0.0")
+end
+
+def hp_setup_temporal_probe(curr: Ptr[F32], x: U32, y: U32) -> Void
+  # Center 0.60 with cardinal neighbors 0.90/0.30 gives wide variance box so hist=0.40 is unclipped.
+  hp_set_px(curr, x, y, 0.60, 0.60, 0.60, 1.0)
+  hp_set_px(curr, x, y - 1, 0.90, 0.90, 0.90, 1.0)
+  hp_set_px(curr, x, y + 1, 0.90, 0.90, 0.90, 1.0)
+  hp_set_px(curr, x - 1, y, 0.30, 0.30, 0.30, 1.0)
+  hp_set_px(curr, x + 1, y, 0.30, 0.30, 0.30, 1.0)
+end
+
+def test_temporal_2d_transp_thin_lock_and_dilated_edge() -> Void
+  mod_tmp = StaticArray[U8, 16384].zero()
+  b = ir.CorbelIrBuilder.zero()
+  cb2d.build_temporal_2d(&b)
+  l_tmp = hp_verify_tamper(&b, mod_tmp.as_slice, "temporal_2d_masks")
+
+  curr = StaticArray[F32, 9216].zero()
+  hist = StaticArray[F32, 9216].zero()
+  dil = StaticArray[F32, 9216].zero()
+  react = StaticArray[F32, 9216].zero()
+  out_t = StaticArray[F32, 9216].zero()
+
+  y: U32 = 0
+  while y < img_h
+    x: U32 = 0
+    while x < img_w
+      hp_set_px(&curr[0], x, y, 0.60, 0.60, 0.60, 1.0)
+      hp_set_px(&hist[0], x, y, 0.40, 0.40, 0.40, 1.0)
+      hp_set_px(&dil[0], x, y, 0.0, 0.0, 0.50, 0.0)
+      hp_set_px(&react[0], x, y, 0.0, 0.0, 0.0, 0.0)
+      x += 1
+    end
+    y += 1
+  end
+
+  # Place isolated probes with identical color/history context and different mask/edge settings:
+  # (6,6): neutral | (12,6): transp=1 | (18,6): reactive=1 | (24,6): thin_lock=1
+  # (30,6): reactive=1 + thin_lock=1 | (36,6): edge_flag=1 | (6,14): depth jump in dil.B only
+  # (12,14): edge_flag=1 + thin_lock=1
+  hp_setup_temporal_probe(&curr[0], 6, 6)
+  hp_setup_temporal_probe(&curr[0], 12, 6)
+  hp_setup_temporal_probe(&curr[0], 18, 6)
+  hp_setup_temporal_probe(&curr[0], 24, 6)
+  hp_setup_temporal_probe(&curr[0], 30, 6)
+  hp_setup_temporal_probe(&curr[0], 36, 6)
+  hp_setup_temporal_probe(&curr[0], 6, 14)
+  hp_setup_temporal_probe(&curr[0], 12, 14)
+
+  hp_set_px(&react[0], 12, 6, 0.0, 1.0, 0.0, 0.0)
+  hp_set_px(&react[0], 18, 6, 1.0, 0.0, 0.0, 0.0)
+  hp_set_px(&react[0], 24, 6, 0.0, 0.0, 1.0, 0.0)
+  hp_set_px(&react[0], 30, 6, 1.0, 0.0, 1.0, 0.0)
+  hp_set_px(&dil[0], 36, 6, 0.0, 0.0, 0.50, 1.0)
+  hp_set_px(&dil[0], 5, 14, 0.0, 0.0, 0.90, 0.0)
+  hp_set_px(&dil[0], 6, 14, 0.0, 0.0, 0.20, 0.0)
+  hp_set_px(&dil[0], 12, 14, 0.0, 0.0, 0.50, 1.0)
+  hp_set_px(&react[0], 12, 14, 0.0, 0.0, 1.0, 0.0)
+
+  env = sw.SwExecEnv.zero()
+  env.hdr_texs[0] = sw.SwHdrImage2D.new(img_w, img_h, &curr[0], img_f32)
+  env.hdr_texs[1] = sw.SwHdrImage2D.new(img_w, img_h, &hist[0], img_f32)
+  env.hdr_texs[2] = sw.SwHdrImage2D.new(img_w, img_h, &dil[0], img_f32)
+  env.hdr_texs[3] = sw.SwHdrImage2D.new(img_w, img_h, &react[0], img_f32)
+  env.hdr_texs[4] = sw.SwHdrImage2D.new(img_w, img_h, &out_t[0], img_f32)
+  env.params_f[0] = 1.0.to_f32 / (img_w.to_f32 - 1.0)
+  env.params_f[1] = 1.0.to_f32 / (img_h.to_f32 - 1.0)
+  env.params_f[2] = 1.0
+  env.params_f[3] = 0.20
+  env.params_f[4] = 0.0
+  env.params_f[5] = 3.0
+  t.assert(sw.dispatch_compute_sw(mod_tmp.as_slice.slice(0, l_tmp), &env, img_w, img_h, 1) == abi.corbel_ok, "temporal_2d masks dispatch ok")
+  t.assert(hp_all_finite(&out_t[0]), "temporal_2d masks finite")
+
+  v_neutral = out_t[(6 * img_w.to_usize + 6) * 4]
+  v_transp = out_t[(6 * img_w.to_usize + 12) * 4]
+  v_react = out_t[(6 * img_w.to_usize + 18) * 4]
+  v_thin = out_t[(6 * img_w.to_usize + 24) * 4]
+  v_react_thin = out_t[(6 * img_w.to_usize + 30) * 4]
+  v_edge = out_t[(6 * img_w.to_usize + 36) * 4]
+  v_depth_jump = out_t[(14 * img_w.to_usize + 6) * 4]
+  v_edge_thin = out_t[(14 * img_w.to_usize + 12) * 4]
+
+  # Expected: neutral=0.44, thin=0.424, edge=0.4592, transp=0.5552, reactive=0.5872
+  t.assert(sw.f32_abs(v_neutral - 0.44) < 0.002, "neutral blend == 0.44")
+  t.assert(v_thin < v_neutral - 0.01, "thin_lock retains more history than neutral")
+  t.assert(v_transp > v_neutral + 0.08, "transp pulls faster toward current than neutral")
+  t.assert(v_react > v_transp + 0.02, "reactive rejects history more strongly than transp")
+  t.assert(sw.f32_abs(v_react_thin - v_react) < 0.002, "reactive overrides thin_lock boost")
+  t.assert(v_edge > v_neutral + 0.01, "dilated edge_flag damps silhouette history")
+  t.assert(sw.f32_abs(v_depth_jump - v_edge) < 0.002, "dilated depth jump in hdr_tex[2].B triggers edge damping")
+  t.assert(sw.f32_abs(v_edge_thin - v_thin) < 0.002, "thin_lock shields silhouette edge from damping")
+end
+
+def hp_strip_mse_rgb(a: Ptr[F32], b: Ptr[F32], x0: U32, x1: U32, y0: U32, y1: U32) -> F32
+  sum: F32 = 0.0
+  cnt: U32 = 0
+  y = y0
+  while y < y1
+    x = x0
+    while x < x1
+      off = (y.to_usize * img_w.to_usize + x.to_usize) * 4
+      dr = a[off + 0] - b[off + 0]
+      dg = a[off + 1] - b[off + 1]
+      db = a[off + 2] - b[off + 2]
+      sum += dr * dr + dg * dg + db * db
+      cnt += 1
+      x += 1
+    end
+    y += 1
+  end
+  sum / (cnt.to_f32 * 3.0)
+end
+
+def test_framegen_2d_depth_disocclusion_improves_strip_quality() -> Void
+  mod_fg = StaticArray[U8, 16384].zero()
+  b = ir.CorbelIrBuilder.zero()
+  cb2d.build_framegen_2d(&b)
+  l_fg = hp_verify_tamper(&b, mod_fg.as_slice, "framegen_2d_disocc")
+
+  prev = StaticArray[F32, 9216].zero()
+  curr = StaticArray[F32, 9216].zero()
+  mid_gt = StaticArray[F32, 9216].zero()
+  mv_p2c = StaticArray[F32, 9216].zero()
+  mv_c2p = StaticArray[F32, 9216].zero()
+  ui = StaticArray[F32, 9216].zero()
+  prev_d_std = StaticArray[F32, 9216].zero()
+  curr_d_std = StaticArray[F32, 9216].zero()
+  prev_d_rz = StaticArray[F32, 9216].zero()
+  curr_d_rz = StaticArray[F32, 9216].zero()
+  out_no_d = StaticArray[F32, 9216].zero()
+  out_std = StaticArray[F32, 9216].zero()
+  out_rz = StaticArray[F32, 9216].zero()
+
+  y: U32 = 0
+  while y < img_h
+    x: U32 = 0
+    while x < img_w
+      p_r: F32 = 0.1
+      c_r: F32 = 0.1
+      m_r: F32 = 0.1
+      pd: F32 = 0.90
+      cd: F32 = 0.90
+      if x >= 12 && x < 24 && y >= 14 && y < 34
+        p_r = 0.9
+        pd = 0.25
+      end
+      if x >= 16 && x < 28 && y >= 14 && y < 34
+        c_r = 0.9
+        cd = 0.25
+      end
+      if x >= 14 && x < 26 && y >= 14 && y < 34
+        m_r = 0.9
+      end
+      hp_set_px(&prev[0], x, y, p_r, p_r * 0.5, 0.1, 1.0)
+      hp_set_px(&curr[0], x, y, c_r, c_r * 0.5, 0.1, 1.0)
+      hp_set_px(&mid_gt[0], x, y, m_r, m_r * 0.5, 0.1, 1.0)
+      hp_set_px(&prev_d_std[0], x, y, pd, 0.0, 0.0, 1.0)
+      hp_set_px(&curr_d_std[0], x, y, cd, 0.0, 0.0, 1.0)
+      hp_set_px(&prev_d_rz[0], x, y, 1.0 - pd, 0.0, 0.0, 1.0)
+      hp_set_px(&curr_d_rz[0], x, y, 1.0 - cd, 0.0, 0.0, 1.0)
+      if x >= 14 && x < 26 && y >= 14 && y < 34
+        hp_set_px(&mv_p2c[0], x, y, 4.0, 0.0, 0.0, 1.0)
+        hp_set_px(&mv_c2p[0], x, y, -4.0, 0.0, 0.0, 1.0)
+      else
+        hp_set_px(&mv_p2c[0], x, y, 0.0, 0.0, 0.0, 1.0)
+        hp_set_px(&mv_c2p[0], x, y, 0.0, 0.0, 0.0, 1.0)
+      end
+      x += 1
+    end
+    y += 1
+  end
+
+  # Inject a NaN depth sample at (0, 0) to confirm finite sanitization.
+  hp_set_px(&prev_d_std[0], 0, 0, abi.unpack_f32(0x7FC00000.to_u32), 0.0, 0.0, 1.0)
+  hp_set_px(&prev_d_rz[0], 0, 0, abi.unpack_f32(0x7FC00000.to_u32), 0.0, 0.0, 1.0)
+
+  inv_w = 1.0.to_f32 / (img_w.to_f32 - 1.0)
+  inv_h = 1.0.to_f32 / (img_h.to_f32 - 1.0)
+
+  # Pass 1: without depth textures (baseline).
+  env0 = sw.SwExecEnv.zero()
+  env0.hdr_texs[0] = sw.SwHdrImage2D.new(img_w, img_h, &prev[0], img_f32)
+  env0.hdr_texs[1] = sw.SwHdrImage2D.new(img_w, img_h, &curr[0], img_f32)
+  env0.hdr_texs[2] = sw.SwHdrImage2D.new(img_w, img_h, &mv_p2c[0], img_f32)
+  env0.hdr_texs[3] = sw.SwHdrImage2D.new(img_w, img_h, &mv_c2p[0], img_f32)
+  env0.hdr_texs[4] = sw.SwHdrImage2D.new(img_w, img_h, &ui[0], img_f32)
+  env0.hdr_texs[5] = sw.SwHdrImage2D.new(img_w, img_h, &out_no_d[0], img_f32)
+  env0.params_f[0] = inv_w
+  env0.params_f[1] = inv_h
+  env0.params_f[2] = 0.5
+  t.assert(sw.dispatch_compute_sw(mod_fg.as_slice.slice(0, l_fg), &env0, img_w, img_h, 1) == abi.corbel_ok, "fg baseline ok")
+
+  # Pass 2: with standard-Z depth textures.
+  env1 = env0
+  env1.hdr_texs[5] = sw.SwHdrImage2D.new(img_w, img_h, &out_std[0], img_f32)
+  env1.hdr_texs[6] = sw.SwHdrImage2D.new(img_w, img_h, &prev_d_std[0], img_f32)
+  env1.hdr_texs[7] = sw.SwHdrImage2D.new(img_w, img_h, &curr_d_std[0], img_f32)
+  env1.params_f[3] = 0.0
+  t.assert(sw.dispatch_compute_sw(mod_fg.as_slice.slice(0, l_fg), &env1, img_w, img_h, 1) == abi.corbel_ok, "fg std-Z depth ok")
+
+  # Pass 3: with reversed-Z depth textures.
+  env2 = env0
+  env2.hdr_texs[5] = sw.SwHdrImage2D.new(img_w, img_h, &out_rz[0], img_f32)
+  env2.hdr_texs[6] = sw.SwHdrImage2D.new(img_w, img_h, &prev_d_rz[0], img_f32)
+  env2.hdr_texs[7] = sw.SwHdrImage2D.new(img_w, img_h, &curr_d_rz[0], img_f32)
+  env2.params_f[3] = 1.0
+  t.assert(sw.dispatch_compute_sw(mod_fg.as_slice.slice(0, l_fg), &env2, img_w, img_h, 1) == abi.corbel_ok, "fg rev-Z depth ok")
+  t.assert(hp_all_finite(&out_std[0]) && hp_all_finite(&out_rz[0]), "depth-weighted framegen outputs finite")
+
+  # Disoccluded strip x in [12, 14), y in [14, 34) and newly-occluded strip x in [26, 28).
+  mse_disocc_base = hp_strip_mse_rgb(&out_no_d[0], &mid_gt[0], 12, 14, 14, 34)
+  mse_disocc_std = hp_strip_mse_rgb(&out_std[0], &mid_gt[0], 12, 14, 14, 34)
+  mse_disocc_rz = hp_strip_mse_rgb(&out_rz[0], &mid_gt[0], 12, 14, 14, 34)
+  mse_occ_std = hp_strip_mse_rgb(&out_std[0], &mid_gt[0], 26, 28, 14, 34)
+  mse_occ_rz = hp_strip_mse_rgb(&out_rz[0], &mid_gt[0], 26, 28, 14, 34)
+  mse_full_base = hp_mse_rgb(&out_no_d[0], &mid_gt[0])
+  mse_full_std = hp_mse_rgb(&out_std[0], &mid_gt[0])
+  mse_full_rz = hp_mse_rgb(&out_rz[0], &mid_gt[0])
+
+  t.assert(mse_disocc_base > 0.05, "baseline disoccluded strip has ghosting error")
+  t.assert(mse_disocc_std < 0.0001, "std-Z depth disocclusion eliminates disoccluded strip ghosting")
+  t.assert(mse_disocc_rz < 0.0001, "rev-Z depth disocclusion eliminates disoccluded strip ghosting")
+  t.assert(mse_disocc_std * 100.0 < mse_disocc_base, "std-Z disoccluded strip MSE improved >100x")
+  t.assert(mse_occ_std < 0.0001 && mse_occ_rz < 0.0001, "newly-occluded strip also selects true background")
+  t.assert(mse_full_std * 10.0 < mse_full_base && mse_full_rz * 10.0 < mse_full_base, "whole-frame MSE drops >10x with depth disocclusion")
+end

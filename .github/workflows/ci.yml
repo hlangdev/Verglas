@@ -15,8 +15,8 @@ jobs:
     env:
       H_VERSION: "0.5.4"
       H_SHA256: "167e9da86cec164e488a349bacd5e802d50d399d3ff68a5eec799a2cf5c2e9d0"
-      HV_VERSION: "0.1.2"
-      HV_SHA256: "5378a0eb1944843c5edab389aa9faf152ab9c8acc0e6c0144a02148cde0d6021"
+      HV_VERSION: "0.1.3"
+      HV_SHA256: "3482711e6633c7e7ab50f32cc1b0b72cc752d8233e60f5827a67ae8e423fd141"
       V_VERSION: "0.5.3"
       V_SHA256: "e4af4b5a14bba7c070e1a0fdf504b28e96ed9a040a7c6ffdbe7d4c9fed7501e7"
       CORBEL_REF: "2fa139ba1ed367c777ff0a70569160a56274e1e0"
@@ -43,7 +43,7 @@ jobs:
           rm -f "${TAR}"
           echo "/tmp/h-${H_VERSION}-linux-x86_64/bin" >> "$GITHUB_PATH"
 
-      - name: Install HV v0.1.2 toolchain
+      - name: Install HV v0.1.3 toolchain
         run: |
           set -eu
           TAR="/tmp/hv-${HV_VERSION}-linux-x86_64.tar.gz"
@@ -73,6 +73,7 @@ jobs:
         working-directory: verglas
         run: |
           make core-obj
+          make bench
           make test-h
 
       - name: Run corbel integration tests
