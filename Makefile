@@ -9,23 +9,30 @@ LD         ?= ld
 AR         ?= ar
 CORBEL_DIR ?= ../corbel
 
-BUILD_DIR  := build
-CORE_OBJ   := $(BUILD_DIR)/verglas_core.o
-PT_C       := $(BUILD_DIR)/verglas_pt.c
-PT_OBJ     := $(BUILD_DIR)/verglas_pt.o
-OBJ_FREE   := $(BUILD_DIR)/verglas.o
-LIB_SO     := $(BUILD_DIR)/libverglas.so
-LIB_A      := $(BUILD_DIR)/libverglas.a
-BENCH_BIN  := $(BUILD_DIR)/verglas_bench
-CLI_BIN    := $(BUILD_DIR)/verglas-cli
-VERIFY_BIN := $(BUILD_DIR)/verglas-verify
+BUILD_DIR   := build
+CORE_OBJ    := $(BUILD_DIR)/verglas_core.o
+PT_C        := $(BUILD_DIR)/verglas_pt.c
+PT_OBJ      := $(BUILD_DIR)/verglas_pt.o
+DENOISE_C   := $(BUILD_DIR)/verglas_denoise.c
+DENOISE_OBJ := $(BUILD_DIR)/verglas_denoise.o
+OBJ_FREE    := $(BUILD_DIR)/verglas.o
+LIB_SO      := $(BUILD_DIR)/libverglas.so
+LIB_A       := $(BUILD_DIR)/libverglas.a
+BENCH_BIN   := $(BUILD_DIR)/verglas_bench
+CLI_BIN     := $(BUILD_DIR)/verglas-cli
+VERIFY_BIN  := $(BUILD_DIR)/verglas-verify
 
 V_PT_CFLAGS := -O2 -fPIC -ffunction-sections -fdata-sections \
 	-D_vcleanup=_verglas_pt_vcleanup \
 	-D_vcleanup_caller=_verglas_pt_vcleanup_caller \
 	-D_vinit_caller=_verglas_pt_vinit_caller
 
-.PHONY: all lib static freestanding core-obj pt-obj shaders bench v-tools hv-verify test test-h test-corbel test-v check-c check-freestanding check-tamper clean
+V_DENOISE_CFLAGS := -O2 -fPIC -ffunction-sections -fdata-sections \
+	-D_vcleanup=_verglas_denoise_vcleanup \
+	-D_vcleanup_caller=_verglas_denoise_vcleanup_caller \
+	-D_vinit_caller=_verglas_denoise_vinit_caller
+
+.PHONY: all lib static freestanding core-obj pt-obj denoise-obj shaders bench v-tools hv-verify test test-h test-corbel test-v check-c check-freestanding check-tamper clean
 
 all: lib static freestanding shaders v-tools hv-verify
 
@@ -39,15 +46,19 @@ pt-obj: $(BUILD_DIR)
 	$(V) -prod -gc none -shared -no-builtin -o $(PT_C) src/verglas_pt.v
 	$(CC) $(V_PT_CFLAGS) -c $(PT_C) -o $(PT_OBJ)
 
-freestanding: core-obj pt-obj
-	$(LD) -r $(CORE_OBJ) $(PT_OBJ) -o $(OBJ_FREE)
+denoise-obj: $(BUILD_DIR)
+	$(V) -prod -gc none -shared -no-builtin -o $(DENOISE_C) src/verglas_denoise.v
+	$(CC) $(V_DENOISE_CFLAGS) -c $(DENOISE_C) -o $(DENOISE_OBJ)
 
-lib: core-obj pt-obj
-	$(CC) -shared -Wl,--gc-sections $(CORE_OBJ) $(PT_OBJ) -o $(LIB_SO)
+freestanding: core-obj pt-obj denoise-obj
+	$(LD) -r $(CORE_OBJ) $(PT_OBJ) $(DENOISE_OBJ) -o $(OBJ_FREE)
 
-static: core-obj pt-obj
+lib: core-obj pt-obj denoise-obj
+	$(CC) -shared -Wl,--gc-sections $(CORE_OBJ) $(PT_OBJ) $(DENOISE_OBJ) -o $(LIB_SO)
+
+static: core-obj pt-obj denoise-obj
 	rm -f $(LIB_A)
-	$(AR) rcs $(LIB_A) $(CORE_OBJ) $(PT_OBJ)
+	$(AR) rcs $(LIB_A) $(CORE_OBJ) $(PT_OBJ) $(DENOISE_OBJ)
 
 shaders:
 	CORBEL_DIR=$(CORBEL_DIR) HLC=$(HLC) ./scripts/build_shaders.sh
