@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 buntatoes
+# Copyright 2026 The H Project Contributors
 #
 # Multi-frame 2D HDR quality and regression suite running Verglas's Corbel IR
 # 2D kernels (depth_dilate_2d, temporal_2d, sharpen_2d, framegen_2d) on

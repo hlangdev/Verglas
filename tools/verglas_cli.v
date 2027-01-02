@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 buntatoes
+// Copyright 2026 The H Project Contributors
 //
 // Cross-platform Verglas CLI written in V and linked directly against the
 // freestanding H object (build/verglas.o) via include/verglas.h.

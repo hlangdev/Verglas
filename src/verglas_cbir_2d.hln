@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 buntatoes
+# Copyright 2026 The H Project Contributors
 #
 # Multi-tap 2D HDR Corbel IR ("CBIR" v1) compute kernel builders for Verglas:
 # - verglas_depth_dilate_2d.cbir  (cross-5 foreground-nearest velocity dilation)

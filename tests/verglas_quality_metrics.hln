@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 buntatoes
+# Copyright 2026 The H Project Contributors
 #
 # verglas_quality_metrics: @[nogc] image-quality metrics library and
 # deterministic synthetic moving-scene generator for upscaling and

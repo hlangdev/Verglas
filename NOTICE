@@ -1,11 +1,11 @@
 Verglas
-Copyright 2026 buntatoes
+Copyright 2026 The H Project Contributors
 
 This software is original work licensed under the Apache License, Version 2.0.
 It contains zero third-party source code or vendored shader implementations.
 
 Build-time shader generation and verification tests use the companion `corbel`
-repository (BSD-3-Clause, Copyright 2026 buntatoes,
+repository (BSD-3-Clause, Copyright 2026 The H Project Contributors,
 https://github.com/hlangdev/corbel).
 
 Algorithms in Verglas are informed by standard published computer graphics and

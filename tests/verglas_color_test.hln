@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 buntatoes
+# Copyright 2026 The H Project Contributors
 #
 # Unit tests for src/verglas_color.hln: sRGB (IEC 61966-2-1), Rec. 709 <-> 2020
 # (ITU-R BT.709 / BT.2020), SMPTE ST 2084 PQ across [0, 10000] nits, Reinhard

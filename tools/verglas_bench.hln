@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 buntatoes
+# Copyright 2026 The H Project Contributors
 #
 # verglas_bench: CPU throughput benchmark for Verglas core math and runtime
 # helper modules across 1080p, 1440p, and 4K Quality (1.5x) presets.

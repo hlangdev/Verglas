@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 buntatoes
+// Copyright 2026 The H Project Contributors
 //
 // Native V unit tests for freestanding src/verglas_pt.v (2-level SAH BVH,
 // Cascaded L1 SH Probe Volume, R2 sampling, presets, settings codec, and CPU tracer).

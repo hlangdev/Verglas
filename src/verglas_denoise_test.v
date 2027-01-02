@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 buntatoes
+// Copyright 2026 The H Project Contributors
 //
 // Native V unit tests for freestanding src/verglas_denoise.v covering
 // push-constant ABI size, descriptor bindings, roughness-to-history

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 buntatoes
+# Copyright 2026 The H Project Contributors
 #
 # Dual-plane HV ("H Vigil") sandboxed Corbel IR ("CBIR" v1) verifier.
 # Runs inside an OS-locked Target process (--policy=strict, Cap.fs_read scoped

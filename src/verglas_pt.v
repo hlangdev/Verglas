@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 buntatoes
+// Copyright 2026 The H Project Contributors
 //
 // verglas_pt: freestanding zero-GC Verglas Fast-RT core & C99 ABI in V.
 // Zero heap allocations, zero libc/libm dependencies (-gc none -no-builtin).

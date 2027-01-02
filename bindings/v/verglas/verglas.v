@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 buntatoes
+// Copyright 2026 The H Project Contributors
 //
 // Idiomatic V bindings for the freestanding libverglas C99 ABI
 // (verglas_core.o, verglas_pt.o, and verglas_denoise.o via build/verglas.o).

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 buntatoes
+// Copyright 2026 The H Project Contributors
 //
 // verglas_denoise: freestanding zero-GC push-constant ABI, descriptor constants,
 // and reference math for the dual-mode half-resolution temporal specular/SSR and

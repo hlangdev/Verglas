@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 buntatoes
+# Copyright 2026 The H Project Contributors
 #
 # Freestanding @[nogc] timestamp-based frame pacer, bounded in-flight queue cap
 # (input-lag guard), and exposure-invariant history reset ratio detector.

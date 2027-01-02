@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 buntatoes
+# Copyright 2026 The H Project Contributors
 #
 # Automated @[nogc] HVGM v1 guest-policy execution and boundary tests for
 # tools/verglas_guest_policy.hlv (compiled to build/verglas_guest_policy.hvgm).
