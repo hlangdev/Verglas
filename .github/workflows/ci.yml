@@ -37,7 +37,7 @@ jobs:
         run: |
           set -eu
           TAR="/tmp/h-${H_VERSION}-linux-x86_64.tar.gz"
-          curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VERSION}/h-${H_VERSION}-linux-x86_64.tar.gz" -o "${TAR}"
+          curl -fsSL "https://github.com/hlangdev/H/releases/download/v${H_VERSION}/h-${H_VERSION}-linux-x86_64.tar.gz" -o "${TAR}"
           printf '%s  %s\n' "${H_SHA256}" "${TAR}" | sha256sum -c -
           tar -xzf "${TAR}" -C /tmp
           rm -f "${TAR}"
@@ -47,7 +47,7 @@ jobs:
         run: |
           set -eu
           TAR="/tmp/hv-${HV_VERSION}-linux-x86_64.tar.gz"
-          curl -fsSL "https://github.com/hlangdev/hv-lang/releases/download/v${HV_VERSION}/hv-${HV_VERSION}-linux-x86_64.tar.gz" -o "${TAR}"
+          curl -fsSL "https://github.com/hlangdev/HV/releases/download/v${HV_VERSION}/hv-${HV_VERSION}-linux-x86_64.tar.gz" -o "${TAR}"
           printf '%s  %s\n' "${HV_SHA256}" "${TAR}" | sha256sum -c -
           tar -xzf "${TAR}" -C /tmp
           rm -f "${TAR}"
